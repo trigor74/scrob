@@ -1877,6 +1877,7 @@
   "conn_api_key_token_optional": "Ключ API / токен (необов'язково)",
   "conn_scrob_bingebase": "Scrob → Bingebase",
   "conn_watched_status": "Статус перегляду",
+  "conn_sync_watched_hint": "Діє також на скроблінг через вебхук у реальному часі: якщо вимкнено, завершене на цьому сервері не позначається переглянутим у Scrob навіть через вебхук.",
   "conn_push_all_history": "Надіслати всю історію",
   "conn_media_managers": "Менеджери медіа",
   "conn_let_me_customize_root_folder_quality": "Дозволити змінювати кореневу теку / профіль якості / теги під час додавання",
@@ -2444,5 +2445,13 @@
   "lists_import_job_lost": "Втрачено зв'язок із завданням імпорту (можливо, сервер перезапустився). Перевірте список, потім імпортуйте ще раз, щоб доповнити його.",
   "settings_episode_order_saved_tvdb": "Нові серіали використовуватимуть порядок TVDB. Для наявних скористайтеся «Застосувати до всіх наявних серіалів».",
   "settings_episode_order_saved_tmdb": "Нові серіали використовуватимуть порядок TMDB.",
-  "conn_sync_watched_hint": "Діє також на скроблінг через вебхук у реальному часі: якщо вимкнено, завершене на цьому сервері не позначається переглянутим у Scrob навіть через вебхук."
+  "settings_display_rating_source": "Джерело оцінки",
+  "settings_display_rating_source_description": "Яку оцінку показують значки на постерах і сторінки назв. Джерела, окрім TMDB, беруться з MDBList, а якщо там немає оцінки для назви — показується TMDB.",
+  "settings_display_rating_source_needs_key": "Потрібен ключ API MDBList — додайте його в розділі {link}. Доти показується лише TMDB.",
+  "settings_display_rating_source_connections": "Підключення",
+  "settings_display_rating_source_tmdb": "TMDB (за замовчуванням)",
+  "settings_display_rating_source_tomatometer": "Rotten Tomatoes – Tomatometer (критики)",
+  "settings_display_rating_source_popcornmeter": "Rotten Tomatoes – Popcornmeter (глядачі)",
+  "settings_display_show_tmdb": "Показувати поруч і TMDB",
+  "settings_display_show_tmdb_description": "Залишати зірку TMDB у тому самому значку, напр. «★ 8.3 | 🍿 94%»."
 }
