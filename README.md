@@ -81,7 +81,7 @@ Scrob syncs your libraries from **Jellyfin**, **Plex**, **Emby**, **Nuvio**, **A
 - **Keep providers in sync**: Keep collection membership, watched status, and playback progress synchronized between media servers, Nuvio, and Stremio. Supports multiple server instances and Nuvio profiles.
 - **Real-time scrobbling**: Webhooks from Jellyfin, Plex, Emby, and Kodi update your watch state as you play - no manual sync needed.
 - **Manual scrobble**: Start a watching session directly from any movie or episode page. Pause, resume, stop, or mark as watched - session progress shows live on the home screen.
-- **Trakt integration**: Sync your watched history, ratings, and lists from Trakt, and push Scrob activity back to Trakt automatically. Connecting live requires a Trakt VIP subscription (a recent Trakt-side restriction) - everyone else can still import via a Trakt data export, no VIP needed. See [Trakt Synchronization](#trakt-synchronization).
+- **Trakt integration**: Sync your watched history, ratings, and lists from Trakt, and push Scrob activity back to Trakt automatically. Connecting live needs your own Trakt API app, which is free to create. You can also import a Trakt data export instead. See [Trakt Synchronization](#trakt-synchronization).
 - **Simkl integration**: Sync your watched history and ratings from Simkl, and push Scrob activity back to Simkl automatically.
 - **MDBList integration**: Pull watched history, ratings, and watchlist items from MDBList, and optionally push Scrob changes back using an MDBList API key.
 - **Bingebase integration**: Push watch history and live scrobbles to your Bingebase account via personal Webhook URL.
@@ -329,7 +329,8 @@ Database migrations run automatically on startup - no manual steps required.
 |---|---|---|
 | `SECRET_KEY` | - | **Required.** JWT signing key. Generate with `openssl rand -hex 32`. |
 | `DATABASE_URL` | - | **Required** (standard image). PostgreSQL connection string (`postgresql+asyncpg://...`). Optional on the omnibus image - if omitted, the embedded database is used. |
-| `ENABLE_REGISTRATIONS` | `false` | Allow new users to register. The first user can always register regardless of this setting. |
+| `ENABLE_REGISTRATIONS` | `false` | Allow new users to register. The first user can always register regardless of this setting, using the setup token (see `SETUP_TOKEN`). |
+| `SETUP_TOKEN` | *(generated)* | Token required to create the first (admin) account or restore a backup while the instance has no users. When unset, one is generated, printed to the server log and stored in `DATA_DIR/setup-token` until the first account exists. |
 | `REGISTRATION_MAX_ALLOWED_USERS` | `0` | Maximum number of registered users. `0` = unlimited. |
 | `SESSION_REMEMBER_DAYS` | `30` | How long a login lasts when **Stay logged in** is ticked on the login page, for password and SSO logins. Without it a login lasts 7 days. |
 | `LIST_IMPORT_MAX_ITEMS` | `10000` | Maximum number of items imported from a TMDB, TVDB, IMDb or MDBList list. Imports run in the background; a list longer than this is cut off and the import dialog says so. |
@@ -527,22 +528,24 @@ Inbound Nuvio identifiers are normalized to TMDB for Scrob's internal matching. 
 
 ## Trakt Synchronization
 
-Trakt now requires a **Trakt VIP** subscription to create a new API application (the client ID/secret used below) - a restriction Trakt introduced on their end, not a Scrob limitation. There are two ways to get your Trakt data into Scrob depending on whether you have VIP:
+There are two ways to get your Trakt data into Scrob:
 
-| | Requires VIP | Imports | Pushes Scrob → Trakt |
+| | Needs | Imports | Pushes Scrob → Trakt |
 |---|---|---|---|
-| **OAuth connection** | Yes (to create the API app) | Watched history, ratings, lists - kept in sync automatically | Yes - watched status, ratings, collection, lists, live "now watching" |
-| **Export import** | No | Watched history, ratings (including per-episode), lists - one-time snapshot per upload | No - pull only |
+| **OAuth connection** | Your own Trakt API app (free) | Watched history, ratings, lists - kept in sync automatically | Yes - watched status, ratings, collection, lists, live "now watching" |
+| **Export import** | Nothing | Watched history, ratings (including per-episode), lists - one-time snapshot per upload | No - pull only |
 
-### OAuth connection (VIP)
+### OAuth connection
 
-1. Go to [trakt.tv/oauth/applications/new](https://trakt.tv/oauth/applications/new) and create an application to get a Client ID and Client Secret.
-2. Open **Connections → Media Trackers → Trakt**, paste them in, and select **Connect Trakt**.
+Creating a Trakt API app no longer needs VIP: Trakt asks for a GitHub account linked in its developer portal instead. Since October 1, 2026, new apps get a Client ID but no Client Secret. Scrob works either way: without a secret it signs in with PKCE, and an older app that still has a secret keeps working as before.
+
+1. Go to [trakt.tv/oauth/applications/new](https://trakt.tv/oauth/applications/new) and create an application. Use `urn:ietf:wg:oauth:2.0:oob` as the redirect URI.
+2. Open **Connections → Media Trackers → Trakt**, paste the Client ID (and the Client Secret, only if your app has one), and select **Connect Trakt**.
 3. Enter the code shown at the provided URL to authorize, on trakt.tv.
 4. Choose what to import under **Trakt → Scrob**, then select **Pull** (incremental) or **Full resync**.
 5. Enable the desired **Scrob → Trakt** options to push watched status, ratings, collection, lists, or live scrobbling back to Trakt.
 
-### Export import (no VIP required)
+### Export import
 
 1. On trakt.tv, go to **Settings → Data** and select **Export now** to download your export zip.
 2. In Scrob, open **Connections → Import**, select the **Trakt** tab, then drop the zip on the upload box (or click it to browse).
@@ -766,7 +769,7 @@ OIDC_AUTO_CREATE_USERS: "true"
 ### Notes
 
 - Setting `OIDC_DISCOVERY_URL` (or both `OIDC_ISSUER` and `OIDC_JWKS_URL`) enables `id_token` signature verification and `(issuer, sub)` identity binding. Without them, Scrob matches users by the `OIDC_IDENTIFIER_FIELD` userinfo claim and logs a warning on first login.
-- The first account created on an empty Scrob instance becomes admin, whether that happens via local registration or SSO. Group and role claims from the IdP are ignored.
+- The first account created on an empty Scrob instance becomes admin, whether that happens via local registration or SSO. Local registration needs the setup token (see `SETUP_TOKEN`); SSO relies on your IdP to decide who may sign in. Group and role claims from the IdP are ignored.
 
 ## Email Validation & SMTP
 
