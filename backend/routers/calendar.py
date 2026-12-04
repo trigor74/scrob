@@ -210,7 +210,8 @@ def _is_definitely_over(show: Show) -> bool:
     повертаємось до перевірки лише за статусом, а не помилково виключаємо."""
     if (show.status or "") not in ("Ended", "Canceled"):
         return False
-    next_air = ((show.tmdb_data or {}).get("next_episode_to_air") or {}).get("air_date")
+    # _WatchlistShow (серіал лише з watchlist, #396) не має tmdb_data — тоді лише статус
+    next_air = ((getattr(show, "tmdb_data", None) or {}).get("next_episode_to_air") or {}).get("air_date")
     return not next_air
 
 
