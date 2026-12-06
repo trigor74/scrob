@@ -85,7 +85,7 @@ Scrob syncs your libraries from **Jellyfin**, **Plex**, **Emby**, **Nuvio**, **A
 - **Simkl integration**: Sync your watched history and ratings from Simkl, and push Scrob activity back to Simkl automatically.
 - **MDBList integration**: Pull watched history, ratings, and watchlist items from MDBList, and optionally push Scrob changes back using an MDBList API key.
 - **Bingebase integration**: Push watch history and live scrobbles to your Bingebase account via personal Webhook URL.
-- **Watch history & ratings**: Track every movie and episode you've watched, including multiple plays with individual timestamps. Log plays manually with a custom date, or remove individual entries - all from the watched button on any movie or episode page. Rate them on a 10-point scale with optional reviews.
+- **Watch history & ratings**: Track every movie and episode you've watched, including multiple plays with individual timestamps. Log plays manually with a custom date, or remove individual entries - all from the watched button on any movie or episode page. Turn on **One-click watched** in Settings to log a play with a single click instead. Every show, season and list has its own history page. Rate them on a 10-point scale with optional reviews.
 - **Season ratings**: Rate individual seasons separately from the overall show.
 - **Rewatches**: Start a rewatch on any show and Scrob tracks progress for that cycle separately, without touching your original watch history.
 - **Watchlist**: One watchlist that Plex, Trakt, MDBList and Simkl all sync with, so a title added on any of them shows up once and reaches the others. See [Watchlist](#watchlist).
@@ -99,8 +99,10 @@ Scrob syncs your libraries from **Jellyfin**, **Plex**, **Emby**, **Nuvio**, **A
 - **Search**: Search TMDB across movies, shows, people, and collections, merged with your local library data.
 - **Pick a Movie / Pick a Show**: Get a suggestion on what to watch next from your library or your streaming services based on your preferences.
 - **Trending & Airing Today**: Daily trending movies and shows from TMDB, plus episodes airing today filtered to your collection.
-- **Episode calendar**: A 15-day episode-by-episode schedule for shows you've collected or are watching.
-- **Continue Watching & Next Up**: Dashboard cards showing in-progress items and the next episode to watch in each series.
+- **Episode calendar**: A 15-day episode-by-episode schedule for shows you've collected, are watching, or have on your watchlist.
+- **Continue Watching & Next Up**: Dashboard cards showing in-progress items and the next episode to watch in each series, with quick Watched, Lists and Collected actions on the Next Up banner.
+- **Your homepage, your way**: Reorder or hide the homepage sections in Settings, and switch Next Up, Shows and Movies between the poster grid and a compact list.
+- **Spoiler protection (opt-in)**: Blur episode titles, descriptions, images, ratings, runtime or comments on episodes you haven't watched yet. Click a blurred part to reveal it.
 - **Statistics**: A per-user stats page - watch time, activity charts, ratings breakdown, and most-watched people/networks - filterable by all-time, year, month, week, or a custom period.
 - **Season & episode tracking**: Detailed season views with per-episode watched state and progress.
 - **Episode ordering**: Watch a show in an alternate episode order - DVD, absolute, alternate or regional order from TheTVDB, or any TMDB episode group (story arc, production, digital). Chosen per show from the **Episode order** control on the show page; every surface the show's episodes appear on - show, season and episode pages, Next Up, Now Playing, the calendar, history and cards - renumbers to match. Season navigation follows the selected order, including shows outside the local library and shows whose first display season is greater than 1. Unique distinctive episode titles can match across different TMDB and TVDB broadcast dates. Forcing an episode-order refresh rebuilds both the TMDB–TVDB mapping and the selected order’s display positions. TheTVDB-sourced orders need a TheTVDB key; TMDB episode groups don't.
@@ -298,7 +300,7 @@ docker run -d \
 
 ### First Setup
 
-1. Open `http://localhost:7330` and create your account.
+1. Open `http://localhost:7330` and create your account. The first account becomes admin and needs the **setup token**: Scrob prints it to the server log on startup (`docker compose logs scrob`) and stores it in `DATA_DIR/setup-token`, or you can set your own with `SETUP_TOKEN`.
 2. Go to **Settings → General** to add your TMDB Read Access Token, then open **Connections → Media Players** to connect Jellyfin, Plex, Emby, Nuvio, or Stremio.
 3. Select which libraries and synchronization directions to enable, then trigger your first sync.
 
@@ -444,6 +446,27 @@ Aiven requires TLS. Append `?ssl=require` to `DATABASE_URL` (asyncpg accepts it)
 ```yaml
 DATABASE_URL: postgresql+asyncpg://user:password@your-aiven-host:5432/scrob?ssl=require
 ```
+
+### TheTVDB metadata
+
+TMDB covers the great majority of titles. A **TheTVDB** key is optional and only affects TVDB-specific paths:
+
+- shows and episodes that exist on TheTVDB but not on TMDB;
+- alternate episode orderings from TheTVDB - DVD, absolute (common for anime), alternate, regional - plus TVDB season metadata, selectable per show under **Episode order** (TMDB episode groups work without a key);
+- matching otherwise-unmatched local episodes through TheTVDB.
+
+With no key configured, all of the above fall back to TMDB-only behaviour; nothing else is affected.
+
+**Which credential to get.** TheTVDB v4 has two key types:
+
+| Type | Where | Auth | Notes |
+|---|---|---|---|
+| Free **project** key | [thetvdb.com/api-information](https://thetvdb.com/api-information) | API key only | Free for projects under the revenue threshold in TheTVDB's terms. Requires attribution - Scrob displays a "Metadata provided by TheTVDB" link on every TVDB-sourced page and in **About**. |
+| **Subscriber-supported** key | TheTVDB dashboard | API key **+ subscriber PIN** | Enter both the key and the PIN in Scrob. |
+
+Configure it per-user in **Settings → General → TVDB API Key** (with the **Subscriber PIN** field for a subscriber key), or server-wide in **Admin → Settings → TVDB** as a fallback for all users. Use **Test key** to verify the pair before saving.
+
+**Rotation / revocation.** Scrob caches the TheTVDB login token in memory for up to 29 days per key. After changing or removing the key or PIN in settings, the new credential takes effect on the next lookup; a stale token for the old credential is discarded on restart.
 
 ### RPDB rating posters
 
@@ -654,6 +677,8 @@ When upgrading from a version with per-service lists, the "Trakt - Watchlist", "
 
 Webhooks update your watch history and Continue Watching in real time. Each user's webhook URL is shown in **Connections** next to the relevant integration.
 
+Items Scrob can't match to TMDB (home videos, unmatched library items) are tracked without metadata by default. Turn on **Ignore unmatched items** on a Jellyfin, Plex or Emby connection to skip them in webhooks and syncs instead.
+
 ```
 # Jellyfin, Plex, Emby - connection_id is shown in Connections next to each server
 https://your-scrob-url/api/proxy/webhooks/{jellyfin|plex|emby}/{connection_id}?api_key=YOUR_API_KEY
@@ -721,7 +746,7 @@ Scrob supports any standards-compliant OpenID Connect provider (Authelia, Authen
 
 ### Minimal config
 
-Add these to the `environment:` section of the `scrob` service in your `docker-compose.yaml` (or `docker-compose.yml` for the omnibus image), or to your `.env` file if you run from source — same place as `DATABASE_URL`, `SECRET_KEY`, and the SMTP vars.
+Add these to the `environment:` section of the `scrob` service in your `docker-compose.yaml` (or `docker-compose.yml` for the omnibus image), or to your `.env` file if you run from source - same place as `DATABASE_URL`, `SECRET_KEY`, and the SMTP vars.
 
 ```yaml
 OIDC_ENABLED: "true"
@@ -732,9 +757,9 @@ OIDC_AUTH_URL: "https://auth.yourdomain.com/application/o/authorize/"
 OIDC_TOKEN_URL: "https://auth.yourdomain.com/application/o/token/"
 OIDC_USERINFO_URL: "https://auth.yourdomain.com/application/o/userinfo/"
 OIDC_REDIRECT_URL: "https://scrob.yourdomain.com/oidc-callback"
-# Recommended — enables id_token signature verification and (issuer, sub) binding:
+# Recommended - enables id_token signature verification and (issuer, sub) binding:
 OIDC_DISCOVERY_URL: "https://auth.yourdomain.com/application/o/scrob/.well-known/openid-configuration"
-# Optional — enables RP-initiated SSO logout (populated from discovery when unset):
+# Optional - enables RP-initiated SSO logout (populated from discovery when unset):
 # OIDC_LOGOUT_URL: "https://auth.yourdomain.com/application/o/scrob/end-session/"
 # OIDC_SCOPES: "openid email profile"     # default shown
 # OIDC_IDENTIFIER_FIELD: "email"          # userinfo field used only in compat mode
@@ -752,7 +777,7 @@ OIDC_AUTO_CREATE_USERS: "true"
 ### MFA, logout, and account linking
 
 - SSO uses the IdP's MFA (number-matching push, passkey, TOTP, etc.). Scrob's own TOTP only runs on password logins.
-- If `OIDC_LOGOUT_URL` is set (or `end_session_endpoint` is present in your discovery document), logging out of Scrob also ends the IdP session. Otherwise Scrob just clears its own cookie — leave it unset for providers that don't offer RP-initiated logout (e.g. Google).
+- If `OIDC_LOGOUT_URL` is set (or `end_session_endpoint` is present in your discovery document), logging out of Scrob also ends the IdP session. Otherwise Scrob just clears its own cookie - leave it unset for providers that don't offer RP-initiated logout (e.g. Google).
 - Existing local accounts with the same **verified** email as the SSO user are linked automatically on first SSO login - the account, library, and TOTP all stay. Scrob never links to an account whose IdP marks `email_verified: false`.
 
 ### Notes
