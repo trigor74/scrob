@@ -1,7 +1,5 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
-  "settings_watchlist_auto_remove": "Прибирати переглянуте зі списку до перегляду",
-  "settings_watchlist_auto_remove_desc": "Переглянуті назви автоматично прибиратимуться з вашого списку до перегляду.",
   "conn_extensions": "Розширення",
   "conn_lampa_plugin_hint": "Вставте цей URL у Lampa → Налаштування → Розширення, щоб установити плагін Scrob.",
   "conn_lampa_plugin_url": "URL плагіна",
@@ -2530,5 +2528,18 @@
   "settings_display_rating_source_tomatometer": "Rotten Tomatoes – Tomatometer (критики)",
   "settings_display_rating_source_popcornmeter": "Rotten Tomatoes – Popcornmeter (глядачі)",
   "settings_display_show_tmdb": "Показувати поруч і TMDB",
-  "settings_display_show_tmdb_description": "Залишати зірку TMDB у тому самому значку, напр. «★ 8.3 | 🍿 94%»."
+  "settings_display_show_tmdb_description": "Залишати зірку TMDB у тому самому значку, напр. «★ 8.3 | 🍿 94%».",
+  "list_auto_remove_watched": "Автоматично прибирати щойно переглянуте",
+  "list_auto_remove_watched_help": "Елемент прибирається після завершеного перегляду, що відбувся вже після ввімкнення цього параметра. Серіали й сезони прибираються, коли переглянуто всі серії, що вийшли. Прибирання синхронізується з підключеними сервісами.",
+  "list_auto_remove_save_error": "Не вдалося зберегти налаштування списку.",
+  "list_auto_remove_load_error": "Не вдалося завантажити ваші списки.",
+  "list_auto_remove_include_earlier": "Також враховувати перегляди від моменту додавання кожного елемента",
+  "list_auto_remove_include_earlier_help": "Застосовується протягом п'яти хвилин і також прибирає елементи, які ви переглянули до ввімкнення автоматичного прибирання.",
+  "list_auto_remove_trash_title": "Нещодавно прибрані (7 днів)",
+  "list_auto_remove_trash_empty": "За останні 7 днів нічого не прибрано автоматично.",
+  "list_auto_remove_trash_load_error": "Не вдалося завантажити нещодавно прибрані елементи.",
+  "list_auto_remove_restore": "Відновити",
+  "list_auto_remove_restore_last_run": "Відновити все з останнього запуску",
+  "list_auto_remove_restore_error": "Не вдалося відновити.",
+  "list_auto_remove_restore_skipped": "Деякі елементи вже були у своєму списку або списку більше не існує."
 }
