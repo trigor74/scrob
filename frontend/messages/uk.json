@@ -1,7 +1,5 @@
 {
   "$schema": "https://inlang.com/schema/inlang-message-format",
-  "settings_watchlist_auto_remove": "Прибирати переглянуте зі списку до перегляду",
-  "settings_watchlist_auto_remove_desc": "Переглянуті назви автоматично прибиратимуться з вашого списку до перегляду.",
   "conn_extensions": "Розширення",
   "conn_lampa_plugin_hint": "Вставте цей URL у Lampa → Налаштування → Розширення, щоб установити плагін Scrob.",
   "conn_lampa_plugin_url": "URL плагіна",
