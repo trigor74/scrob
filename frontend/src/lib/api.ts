@@ -578,7 +578,6 @@ export interface UserSettings {
   next_up_by_recent_watch: boolean;
   rate_prompt_movies: boolean;
   rate_prompt_episodes: boolean;
-  watchlist_auto_remove: boolean;
   duplicate_watch_window_minutes: number | null;
   condense_history_by_show: boolean;
   one_click_watched?: boolean;
