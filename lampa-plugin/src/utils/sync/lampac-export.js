@@ -64,7 +64,7 @@ import * as api from '../api'
 import * as engine from './engine'
 import { resolveSeasonEpisode } from './timeline'
 import { getProfiles } from '../storage'
-import { detectMediaType } from './mapping'
+import { detectMediaType, hasTmdbId } from './mapping'
 
 var WATCHED_THRESHOLD_PERCENT = 90
 var PROGRESS_FLOOR_PERCENT = 1.5   // same "meaningful progress" floor used elsewhere (timeline.js)
@@ -203,6 +203,7 @@ function resolveCardTimecodes(card, raw) {
 // Same, from an already-parsed { hash: {duration, time, percent, updated} }
 // map - shared with the /timecode/dump path below (its hash-only rows).
 function resolveParsedTimecodes(card, timecodes) {
+    if (!hasTmdbId(card)) return []
     var hashes = Object.keys(timecodes)
     if (!hashes.length) return []
 

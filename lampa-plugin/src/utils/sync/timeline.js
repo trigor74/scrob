@@ -76,7 +76,7 @@ import * as api from '../api'
 import { enqueueRetry } from './engine'
 import { bindPlaybackUpdate } from './handler'
 import { KEYS, hasSession } from '../storage'
-import { detectMediaType } from './mapping'
+import { detectMediaType, hasTmdbId } from './mapping'
 
 var WATCHED_THRESHOLD_PERCENT = 90
 var HEARTBEAT_THROTTLE_MS = 15000   // periodic heartbeat driven by Timeline updates
@@ -724,7 +724,7 @@ function onTimelineUpdate(e) {
 // hash doesn't belong to this context's title at all.
 function resolveExternalIdentity(hash) {
     var card = externalContext.card
-    if (!card) return null
+    if (!hasTmdbId(card)) return null
     if (externalContext.isSeries) {
         var se = resolveSeasonEpisode(hash, externalContext.originalName)
         if (!se.season || !se.episode) return null
@@ -937,7 +937,7 @@ function resolveManualIdentity(hash) {
     var active = Lampa.Activity.active()
     if (!active) return null
     var card = active.card_data || active.card || active.movie
-    if (!card || !card.id) return null
+    if (!hasTmdbId(card)) return null
     var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv')
     if (!isSeries) return null // movies out of scope, see module header above
 
@@ -1313,6 +1313,11 @@ function onNativeVideoDurationChange(e) {
 // ─── Server calls ──────────────────────────────────────────
 
 function startScrobSession() {
+    if (!hasTmdbId(session.card)) {
+        console.log('ScrobTimeline', 'card has no TMDB id, session not started', session.card.id)
+        resetSessionState() // як і після відмови сервера
+        return
+    }
     var startGen = session.gen
     var isSeries = session.isSeries
     var runtimeMinutes = resolveRuntimeMinutes(
@@ -1548,7 +1553,7 @@ function onActivityStart(e) {
     if (!running) return
     if (!e || e.type !== 'start' || e.component !== 'full') return
     var card = e.object && (e.object.card || (e.object.data && e.object.data.movie) || e.object.movie)
-    if (!card || !card.id) return
+    if (!hasTmdbId(card)) return
 
     var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv')
     var sameProfile = profileSnapshot()
@@ -1576,7 +1581,7 @@ function pullActiveCard() {
     var active = Lampa.Activity.active()
     if (!active || active.component !== 'full') return
     var card = active.card_data || active.card || active.movie
-    if (!card || !card.id) return
+    if (!hasTmdbId(card)) return
 
     var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv')
     var sameProfile = profileSnapshot()
@@ -1687,7 +1692,7 @@ function collectPrefetchCandidates() {
         var cards = Lampa.Favorite.get({ type: keys[k] }) || []
         for (var i = 0; i < cards.length; i++) {
             var card = cards[i]
-            if (!card || !card.id) continue
+            if (!hasTmdbId(card)) continue
             var mediaType = detectMediaType(card)
             if (mediaType === 'person') continue
             var type = mediaType === 'series' ? 'tv' : 'movie'

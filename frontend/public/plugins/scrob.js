@@ -1861,6 +1861,12 @@
       return keys;
     }
 
+    // Чи є id картки номером TMDB. Картки з інших джерел мають id на зразок 'plex_16359':
+    // Scrob таких не знає, сервер відповідає 422, а в пакетному запиті - на весь пакет.
+    function hasTmdbId(card) {
+      return !!card && /^[1-9]\d*$/.test(String(card.id));
+    }
+
     // Detect entity type from a Lampa card object.
     // Returns: 'person' | 'series' | 'movie'
     function detectMediaType(card) {
@@ -5165,7 +5171,7 @@
     // hash doesn't belong to this context's title at all.
     function resolveExternalIdentity(hash) {
       var card = externalContext.card;
-      if (!card) return null;
+      if (!hasTmdbId(card)) return null;
       if (externalContext.isSeries) {
         var se = resolveSeasonEpisode(hash, externalContext.originalName);
         if (!se.season || !se.episode) return null;
@@ -5402,7 +5408,7 @@
       var active = Lampa.Activity.active();
       if (!active) return null;
       var card = active.card_data || active.card || active.movie;
-      if (!card || !card.id) return null;
+      if (!hasTmdbId(card)) return null;
       var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv');
       if (!isSeries) return null; // movies out of scope, see module header above
 
@@ -5792,6 +5798,11 @@
     // ─── Server calls ──────────────────────────────────────────
 
     function startScrobSession() {
+      if (!hasTmdbId(session.card)) {
+        console.log('ScrobTimeline', 'card has no TMDB id, session not started', session.card.id);
+        resetSessionState(); // як і після відмови сервера
+        return;
+      }
       var startGen = session.gen;
       var isSeries = session.isSeries;
       var runtimeMinutes = resolveRuntimeMinutes(session.card, {
@@ -6031,7 +6042,7 @@
       if (!running$1) return;
       if (!e || e.type !== 'start' || e.component !== 'full') return;
       var card = e.object && (e.object.card || e.object.data && e.object.data.movie || e.object.movie);
-      if (!card || !card.id) return;
+      if (!hasTmdbId(card)) return;
       var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv');
       var sameProfile = profileSnapshot();
       getWatchStatus(card.id, isSeries ? 'tv' : 'movie', function (items) {
@@ -6058,7 +6069,7 @@
       var active = Lampa.Activity.active();
       if (!active || active.component !== 'full') return;
       var card = active.card_data || active.card || active.movie;
-      if (!card || !card.id) return;
+      if (!hasTmdbId(card)) return;
       var isSeries = !!(card.number_of_seasons || card.first_air_date || card.type === 'tv');
       var sameProfile = profileSnapshot();
       getWatchStatus(card.id, isSeries ? 'tv' : 'movie', function (items) {
@@ -6168,7 +6179,7 @@
         }) || [];
         for (var i = 0; i < cards.length; i++) {
           var card = cards[i];
-          if (!card || !card.id) continue;
+          if (!hasTmdbId(card)) continue;
           var mediaType = detectMediaType(card);
           if (mediaType === 'person') continue;
           var type = mediaType === 'series' ? 'tv' : 'movie';
@@ -7251,6 +7262,7 @@
     // Same, from an already-parsed { hash: {duration, time, percent, updated} }
     // map - shared with the /timecode/dump path below (its hash-only rows).
     function resolveParsedTimecodes(card, timecodes) {
+      if (!hasTmdbId(card)) return [];
       var hashes = Object.keys(timecodes);
       if (!hashes.length) return [];
       var title = card.title || card.name || card.original_title || '';
@@ -8044,7 +8056,7 @@
       if (!Lampa.Storage.get(KEYS.SHOW_LAST_EPISODE_BADGE, true)) return;
       if (!isTvCard(e)) return;
       var card = e.data.movie;
-      if (!card.id) return;
+      if (!hasTmdbId(card)) return;
       getWatchStatus(card.id, 'tv', function (items) {
         var lastWatched = pickLastWatched(items);
         if (!lastWatched) return;

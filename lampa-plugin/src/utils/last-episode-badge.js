@@ -26,6 +26,7 @@
 
 import * as api from './api'
 import { KEYS, hasSession } from './storage'
+import { hasTmdbId } from './sync/mapping'
 
 function isTvCard(e) {
     return !!(e && e.data && e.data.movie && e.object && e.object.method === 'tv')
@@ -136,7 +137,7 @@ function showBadge(iconSvg, e) {
     if (!isTvCard(e)) return
 
     var card = e.data.movie
-    if (!card.id) return
+    if (!hasTmdbId(card)) return
 
     api.getWatchStatus(card.id, 'tv', function (items) {
         var lastWatched = pickLastWatched(items)

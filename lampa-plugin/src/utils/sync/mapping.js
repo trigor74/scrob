@@ -79,6 +79,12 @@ export function syncableKeys(favorite) {
     return keys
 }
 
+// Чи є id картки номером TMDB. Картки з інших джерел мають id на зразок 'plex_16359':
+// Scrob таких не знає, сервер відповідає 422, а в пакетному запиті - на весь пакет.
+export function hasTmdbId(card) {
+    return !!card && /^[1-9]\d*$/.test(String(card.id))
+}
+
 // Detect entity type from a Lampa card object.
 // Returns: 'person' | 'series' | 'movie'
 export function detectMediaType(card) {
