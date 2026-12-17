@@ -2422,6 +2422,43 @@
     // Менший список нічого не каже про масову втрату: 1-2 картки могли й видалити.
     var MASS_LOSS_MIN_ITEMS = 3;
 
+    // ─── Зупинка посеред запитів ──────────────────────────────
+
+    // Змінюється в stop(). Звірка - це ланцюжок запитів, і stop() (перемикання профілю,
+    // вихід) його не обривав: відповідь старого запуску дописувала картки попереднього
+    // профілю у favorite й дзеркало нового, слала їх на сервер уже з новим ключем і
+    // скидала updateRunning нової звірки. Тому все, що старий запуск ще чекає, після
+    // stop() просто не виконується; прапорці, які воно мало скинути, скидає сам stop().
+    var runId = 0;
+    function live(fn) {
+      if (typeof fn !== 'function') return fn;
+      var id = runId;
+      return function () {
+        if (id === runId) fn.apply(null, arguments);
+      };
+    }
+
+    // Той самий запит, але його колбеки діють лише до stop().
+    function liveRequest(request) {
+      return function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) args.push(live(arguments[i]));
+        return request.apply(null, args);
+      };
+    }
+
+    // Усі запити цього файлу - через обгортку; напряму restApi не викликати.
+    var api = {
+      getLists: liveRequest(getLists),
+      createList: liveRequest(createList),
+      getListItems: liveRequest(getListItems),
+      addListItem: liveRequest(addListItem),
+      deleteListItem: liveRequest(deleteListItem),
+      getDropped: liveRequest(getDropped),
+      dropMedia: liveRequest(dropMedia),
+      undropMedia: liveRequest(undropMedia)
+    };
+
     // ─── Conflict detection ───────────────────────────────────
 
     // Detect conflicts with other sync mechanisms.
@@ -2609,7 +2646,7 @@
       var tmdbId = parseInt(card.id, 10);
       if (!tmdbId) return;
       var isSeries = detectMediaType(card) === 'series';
-      var call = action === 'add' ? dropMedia : undropMedia;
+      var call = action === 'add' ? api.dropMedia : api.undropMedia;
       call(tmdbId, isSeries, function () {}, function (err) {
         if (isAuthError(err)) {
           pauseSync('Authentication expired');
@@ -2687,7 +2724,7 @@
       if (dropPullInFlight) return;
       if (!force && Date.now() - lastDropPullAt < DROP_PULL_MIN_INTERVAL_MS) return;
       dropPullInFlight = true;
-      getDropped(function (result) {
+      api.getDropped(function (result) {
         dropPullInFlight = false;
         lastDropPullAt = Date.now();
         var favorite = readFavorite();
@@ -2946,7 +2983,7 @@
       var mediaType = detectMediaType(op.card);
       var key = elementKey(mediaType, cardId);
       if (op.method === 'add') {
-        addListItem(target.listId, cardId, mediaType, function (response) {
+        api.addListItem(target.listId, cardId, mediaType, function (response) {
           setItemId(target.listName, key, response && response.id ? response.id : null);
           // Notify other devices; our own state already converged via the queue.
           done();
@@ -2978,7 +3015,7 @@
           fetchItemId(target.listId, target.listName, key, function (resolved) {
             var rid = getItemId(target.listName, key);
             if (rid) {
-              deleteListItem(target.listId, rid, function () {
+              api.deleteListItem(target.listId, rid, function () {
                 removeItemId(target.listName, key);
                 done();
               }, function (err) {
@@ -3006,7 +3043,7 @@
           }, true);
           return;
         }
-        deleteListItem(target.listId, itemId, function () {
+        api.deleteListItem(target.listId, itemId, function () {
           removeItemId(target.listName, key);
           done();
         }, function (err) {
@@ -3032,7 +3069,7 @@
     // Fetch the server item_id for one element key (fixes 409 null-marks).
     // When onlyCheck is set, never creates — just resolves or drops the mark.
     function fetchItemId(listId, listName, key, callback, onlyCheck) {
-      getListItems(listId, function (items) {
+      api.getListItems(listId, function (items) {
         var set = scrobElementSet(items);
         if (set[key]) {
           setItemId(listName, key, set[key].itemId);
@@ -3054,7 +3091,7 @@
     // Creates missing lists. Returns map: { listName: listId }
     // Mapped keys use the mapped Scrob list; unmapped keys use [Lampa] lists.
     function resolveLists(callback) {
-      getLists(function (serverLists) {
+      api.getLists(function (serverLists) {
         // Index server lists by name and by id for O(1) lookup
         var byName = {};
         var byId = {};
@@ -3085,7 +3122,7 @@
             checkDone();
           } else {
             pending++;
-            createList(name, function (created) {
+            api.createList(name, function (created) {
               resolved[name] = created.id;
               setList(name, created.id);
               checkDone();
@@ -3172,7 +3209,7 @@
           if (callback) callback();
         });
       }
-      getLists(function (serverLists) {
+      api.getLists(function (serverLists) {
         var byName = {};
         for (var i = 0; i < serverLists.length; i++) {
           byName[serverLists[i].name] = serverLists[i];
@@ -3181,7 +3218,7 @@
           setList(name, byName[name].id);
           afterResolve(byName[name].id);
         } else {
-          createList(name, function (created) {
+          api.createList(name, function (created) {
             setList(name, created.id);
             afterResolve(created.id);
           }, callback);
@@ -3191,7 +3228,7 @@
 
     // ─── Converge: single update() for inbound WS + polling ───
     // Mirrors Account.Bookmarks.update(): fetch everything, converge every pair,
-    // single favorite write, bump the Tracker stamp.
+    // write favorite per changed list (before its mirror), bump the Tracker stamp.
 
     function update(reason) {
       if (!running$2 || !hasSession()) return;
@@ -3208,7 +3245,7 @@
       // Own throttle/in-flight guard (pullDropped() itself) - independent of
       // updateRunning above, never blocks or is blocked by the /lists convergence.
       pullDropped();
-      getLists(function (serverLists) {
+      api.getLists(function (serverLists) {
         convergeAll(serverLists, function () {
           updateRunning = false;
         });
@@ -3294,16 +3331,11 @@
         }
       }
       var names = Object.keys(targets);
-      var changed = false;
       function next(index) {
         if (index >= names.length) {
-          if (changed) {
-            tracked.write();
-            save(get());
-          } else {
-            // Still bump the Tracker stamp: converged-noop is a successful sync.
-            save(get());
-          }
+          // Bump the Tracker stamp even for a converged no-op: it is a successful sync.
+          // Favorite вже записано в convergeOneList().
+          save(get());
           // Self-heal pass: brand-new local keys with no server list yet.
           selfHeal(tracked.current(), map, byId, byName, function () {
             done();
@@ -3316,8 +3348,7 @@
           next(index + 1);
           return;
         }
-        convergeOneList(listName, target.listId, target.lampaKey, tracked, function (listChanged) {
-          if (listChanged) changed = true;
+        convergeOneList(listName, target.listId, target.lampaKey, tracked, function () {
           next(index + 1);
         });
       }
@@ -3334,7 +3365,7 @@
     // Converge one pair: pull remote→local and push local→remote, REST only.
     // `tracked` - trackFavorite(): favorite беремо вже після відповіді сервера.
     function convergeOneList(listName, listId, lampaKey, tracked, callback) {
-      getListItems(listId, function (scrobItems) {
+      api.getListItems(listId, function (scrobItems) {
         var favorite = tracked.current();
         var scrobSet = scrobElementSet(scrobItems);
         var localSet = localElementSet(favorite, lampaKey);
@@ -3388,14 +3419,18 @@
           }
         }
         var listChanged = toAddLocal.length > 0 || toRemoveLocal.length > 0;
-        for (var ai = 0; ai < toAddLocal.length; ai++) {
-          tracked.add(lampaKey, toAddLocal[ai].key, toAddLocal[ai].media);
+        var ai, ri;
+        for (ai = 0; ai < toAddLocal.length; ai++) tracked.add(lampaKey, toAddLocal[ai].key, toAddLocal[ai].media);
+        for (ri = 0; ri < toRemoveLocal.length; ri++) tracked.remove(lampaKey, toRemoveLocal[ri]);
+        // Favorite пишемо одразу й раніше за дзеркало, а не раз наприкінці звірки:
+        // якщо її перервати (stop(), закрили застосунок), картка лишилася б у дзеркалі
+        // без запису у favorite - і вже не з'явилася б, бо така розбіжність виглядає
+        // як видалення (див. markMassLoss()).
+        if (listChanged) tracked.write();
+        for (ai = 0; ai < toAddLocal.length; ai++) {
           setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId);
         }
-        for (var ri = 0; ri < toRemoveLocal.length; ri++) {
-          tracked.remove(lampaKey, toRemoveLocal[ri]);
-          removeItemId(listName, toRemoveLocal[ri]);
-        }
+        for (ri = 0; ri < toRemoveLocal.length; ri++) removeItemId(listName, toRemoveLocal[ri]);
 
         // Local-first: push what is local but missing on the server.
         // Skip elements already marked permanently unpushable (markItemFailed) -
@@ -3408,17 +3443,8 @@
         for (var lk in freshLocal) {
           if (!scrobSet[lk] && !isItemFailed(listName, lk)) toPush.push(lk);
         }
-        if (toPush.length === 0) {
-          callback(listChanged);
-          return;
-        }
-        if (listChanged) listChanged = true;
-        pushRestItems(listId, listName, toPush, 0, function () {
-          callback(true);
-        });
-      }, function () {
-        callback(false);
-      });
+        pushRestItems(listId, listName, toPush, 0, callback);
+      }, callback);
     }
 
     // Sequential REST push with 150ms pause between writes. Each step re-arms
@@ -3444,17 +3470,17 @@
         pushRestItems(listId, listName, items, index + 1, callback);
         return;
       }
-      addListItem(listId, tmdbId, parts.mediaType, function (response) {
+      api.addListItem(listId, tmdbId, parts.mediaType, function (response) {
         setItemId(listName, items[index], response && response.id ? response.id : null);
-        setTimeout(function () {
+        setTimeout(live(function () {
           pushRestItems(listId, listName, items, index + 1, callback);
-        }, 150);
+        }), 150);
       }, function (err, status) {
         if (status === 409 || String(err).indexOf('409') !== -1) {
           fetchItemId(listId, listName, items[index], function () {
-            setTimeout(function () {
+            setTimeout(live(function () {
               pushRestItems(listId, listName, items, index + 1, callback);
-            }, 150);
+            }), 150);
           });
           return;
         }
@@ -3471,9 +3497,9 @@
           // no amount of retrying ever succeeds. Mark it instead of queuing
           // a retry that would just fail identically forever.
           markItemFailed(listName, items[index]);
-          setTimeout(function () {
+          setTimeout(live(function () {
             pushRestItems(listId, listName, items, index + 1, callback);
-          }, 150);
+          }), 150);
           return;
         }
         enqueueRetry({
@@ -3484,9 +3510,9 @@
           tmdbId: tmdbId,
           mediaType: parts.mediaType
         });
-        setTimeout(function () {
+        setTimeout(live(function () {
           pushRestItems(listId, listName, items, index + 1, callback);
-        }, 150);
+        }), 150);
       });
     }
 
@@ -3607,19 +3633,19 @@
         if (typeof op.run !== 'function') return;
         op.run(function done() {
           // Success — nothing more to do, already removed from the queue.
-        }, function fail() {
+        }, live(function fail() {
           // Same pattern as 'add'/'remove' below: a retry-of-a-retry that
           // fails again is dropped silently past RETRY_MAX, not renotified —
           // enqueueRetry() itself already shows the Noty on the FIRST failure.
           op.retries = (op.retries || 0) + 1;
           if (op.retries <= RETRY_MAX) retryQueue.push(op);
-        });
+        }));
       } else if (op.type === 'add') {
         var parts = parseElementKey(op.key);
         var tmdbId = op.tmdbId || parseInt(parts.tmdbId, 10);
         var mediaType = op.mediaType || parts.mediaType;
         if (!tmdbId) return;
-        addListItem(op.listId, tmdbId, mediaType, function (response) {
+        api.addListItem(op.listId, tmdbId, mediaType, function (response) {
           setItemId(op.listName, op.key, response && response.id ? response.id : null);
         }, function (err, status) {
           if (status === 409 || String(err).indexOf('409') !== -1) {
@@ -3644,7 +3670,7 @@
           fetchItemId(op.listId, op.listName, op.key, function (resolved) {
             var rid = resolved || getItemId(op.listName, op.key);
             if (rid) {
-              deleteListItem(op.listId, rid, function () {
+              api.deleteListItem(op.listId, rid, function () {
                 removeItemId(op.listName, op.key);
               }, function () {
                 op.retries = (op.retries || 0) + 1;
@@ -3656,7 +3682,7 @@
           }, true);
           return;
         }
-        deleteListItem(op.listId, itemId, function () {
+        api.deleteListItem(op.listId, itemId, function () {
           removeItemId(op.listName, op.key);
         }, function () {
           op.retries = (op.retries || 0) + 1;
@@ -3787,7 +3813,7 @@
     // Merge a single pair: union of local category and Scrob list, REST only.
     function mergePair(lampaKey, listId, listName, callback) {
       console.log('ScrobSync', 'merge pair', listName);
-      getListItems(listId, function (scrobItems) {
+      api.getListItems(listId, function (scrobItems) {
         var tracked = trackFavorite();
         var scrobSet = scrobElementSet(scrobItems);
         var localSet = localElementSet(tracked.current(), lampaKey);
@@ -3808,23 +3834,23 @@
           });
         }
         pushRestItems(listId, listName, toAdd, 0, function () {
+          var p;
           tracked.current(); // за час push favorite могли підмінити
-          for (var p = 0; p < toPull.length; p++) {
-            tracked.add(lampaKey, toPull[p].key, toPull[p].media);
+          for (p = 0; p < toPull.length; p++) tracked.add(lampaKey, toPull[p].key, toPull[p].media);
+          if (toPull.length) tracked.write(); // раніше за дзеркало - див. convergeOneList()
+          for (p = 0; p < toPull.length; p++) {
             setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId);
           }
           // Adopt server item_ids for keys the push just created (409 or fresh).
-          getListItems(listId, function (fresh) {
+          api.getListItems(listId, function (fresh) {
             var freshSet = scrobElementSet(fresh);
             for (var fk in freshSet) {
               setItemId(listName, fk, freshSet[fk].itemId);
             }
-            tracked.write();
             if (!getList(listName)) setList(listName, listId);
             save(get());
             callback();
           }, function () {
-            tracked.write();
             if (!getList(listName)) setList(listName, listId);
             save(get());
             callback();
@@ -3890,7 +3916,7 @@
       save(m);
 
       // Re-resolve the default [Lampa] list and reconcile via the single update() path
-      getLists(function (serverLists) {
+      api.getLists(function (serverLists) {
         var byName = {};
         for (var i = 0; i < serverLists.length; i++) {
           byName[serverLists[i].name] = serverLists[i];
@@ -3977,6 +4003,7 @@
     // Stop the sync engine
     function stop$1() {
       running$2 = false;
+      runId++; // відповіді на запити цього запуску більше не виконуються - див. live()
       console.log('ScrobSync', 'stopped');
       unbindSocketHandlers();
       activeSocket = null;
@@ -4006,6 +4033,7 @@
         updateTimer = null;
       }
       updateRunning = false;
+      healing = false;
       pushRunning = false;
       pushQueue = [];
       recentRemoves = {};
