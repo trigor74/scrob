@@ -2121,6 +2121,15 @@
       for (var i = 0; i < found.length; i++) delete list.own[found[i]];
       save(m);
     }
+
+    // Favorite активного профілю підмінили цілком даними lampac. Кожен список тримає ознаку,
+    // доки його не звірять, - і після перезапуску теж.
+    function markReplaced() {
+      var m = get();
+      for (var name in m.lists) m.lists[name].replaced = 2;
+      m.time = 0; // звірити одразу
+      Lampa.Storage.set(mirrorKey(), m);
+    }
     function isReplaced(listName) {
       var list = getList(listName);
       return !!(list && list.replaced);
@@ -3035,6 +3044,12 @@
       Lampa.Listener.follow('state:changed', function (e) {
         if (e && e.target === 'favorite' && e.reason === 'update') onUserChange(e.type, e.card);
       });
+    }
+
+    // Favorite активного профілю підмінили цілком (levende бере його з lampac) - викликати
+    // після зміни ACTIVE_PROFILE_ID і до start(). Див. журнал у mirror.js.
+    function favoriteReplaced() {
+      markReplaced();
     }
     function push(method, lampaKey, card) {
       if (method === 'remove') markRecentRemove(lampaKey, card && card.id);
@@ -6496,6 +6511,11 @@
       levendeManaged = false;
       Lampa.Storage.set(ACTIVE_FLAG_KEY, false);
       Lampa.Storage.set(MANAGED_FLAG_KEY, false);
+      // levende немає, тож відкладений isSwitchPending() старт уже ніхто не зробить
+      if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
+        start$1();
+        start();
+      }
       if (onApplyCallback) onApplyCallback();
     }
 
@@ -6806,6 +6826,9 @@
         // syncLabel(), або вхід логіном/паролем до першого doApply() поставив
         // голий id акаунта) - зупиняємо синхронізацію, переносимо дані й
         // ставимо правильний; блок нижче запустить її знову.
+        // Favorite підмінено лише тоді, коли було справжнє перемикання, а не
+        // через сам перехід на новий підпис.
+        var switched = haltedForSwitch;
         if (String(Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID, '')) !== syncLabel(profile.profileId)) {
           stop$1();
           stop();
@@ -6817,6 +6840,7 @@
         }
         if (haltedForSwitch) {
           haltedForSwitch = false;
+          if (switched) favoriteReplaced();
           if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
             start$1();
             start();
@@ -6899,6 +6923,10 @@
       adoptCredentials(true);
       Lampa.Storage.set(CURRENT_PROFILE_KEY, profile.profileId);
       Lampa.Storage.set(HAS_APPLIED_KEY, true);
+
+      // levende щойно взяв favorite цього профілю з lampac, а той не знає про зміни,
+      // які вніс Scrob (журнал у sync/mirror.js). Після зміни підпису й до start().
+      if (haltedForSwitch) favoriteReplaced();
       haltedForSwitch = false;
       if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
         start$1();
@@ -6932,6 +6960,15 @@
         // onSelect) - виняток звідси не має зірвати саме перемикання.
         console.error('ScrobLevendeBridge', 'haltSyncForSwitch failed:', err);
       }
+    }
+
+    // levende вже перемкнув профіль, а doApply() ще не змінив облікові дані: сторінку
+    // перезавантажено раніше (тип оновлення 'full' або короткий таймаут синхронізації).
+    // Синхронізацію тоді запускає не main.js, а doApply() після 'changed', яке levende
+    // шле на кожному старті, - інакше вибране нового профілю пішло б у старий акаунт.
+    function isSwitchPending() {
+      if (!levendeActive || !Lampa.Storage.get(HAS_APPLIED_KEY, false)) return false;
+      return String(Lampa.Storage.get('lampac_profile_id', '')) !== String(Lampa.Storage.get(CURRENT_PROFILE_KEY, ''));
     }
 
     // Called from the 'profile' Listener in main.js.
@@ -9830,7 +9867,8 @@
         updateHeaderButton();
 
         // Start sync if enabled (lifecycle wiring)
-        if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
+        // Під levende не стартувати, поки перемикання профілю не застосовано
+        if (Lampa.Storage.get(KEYS.SYNC_ENABLED) && !isSwitchPending()) {
           start$1();
           start();
         }

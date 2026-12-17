@@ -156,6 +156,11 @@ function resetLevendeState() {
     levendeManaged = false
     Lampa.Storage.set(ACTIVE_FLAG_KEY, false)
     Lampa.Storage.set(MANAGED_FLAG_KEY, false)
+    // levende немає, тож відкладений isSwitchPending() старт уже ніхто не зробить
+    if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
+        sync.start()
+        timelineSync.start()
+    }
     if (onApplyCallback) onApplyCallback()
 }
 
@@ -478,6 +483,9 @@ function doApplyUnsafe(profile) {
         // syncLabel(), або вхід логіном/паролем до першого doApply() поставив
         // голий id акаунта) - зупиняємо синхронізацію, переносимо дані й
         // ставимо правильний; блок нижче запустить її знову.
+        // Favorite підмінено лише тоді, коли було справжнє перемикання, а не
+        // через сам перехід на новий підпис.
+        var switched = haltedForSwitch
         if (String(Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID, '')) !== syncLabel(profile.profileId)) {
             sync.stop()
             timelineSync.stop()
@@ -489,6 +497,7 @@ function doApplyUnsafe(profile) {
         }
         if (haltedForSwitch) {
             haltedForSwitch = false
+            if (switched) sync.favoriteReplaced()
             if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
                 sync.start()
                 timelineSync.start()
@@ -575,6 +584,9 @@ function doApplyUnsafe(profile) {
     Lampa.Storage.set(CURRENT_PROFILE_KEY, profile.profileId)
     Lampa.Storage.set(HAS_APPLIED_KEY, true)
 
+    // levende щойно взяв favorite цього профілю з lampac, а той не знає про зміни,
+    // які вніс Scrob (журнал у sync/mirror.js). Після зміни підпису й до start().
+    if (haltedForSwitch) sync.favoriteReplaced()
     haltedForSwitch = false
     if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
         sync.start()
@@ -610,6 +622,15 @@ function haltSyncForSwitch(profileId) {
         // onSelect) - виняток звідси не має зірвати саме перемикання.
         console.error('ScrobLevendeBridge', 'haltSyncForSwitch failed:', err)
     }
+}
+
+// levende вже перемкнув профіль, а doApply() ще не змінив облікові дані: сторінку
+// перезавантажено раніше (тип оновлення 'full' або короткий таймаут синхронізації).
+// Синхронізацію тоді запускає не main.js, а doApply() після 'changed', яке levende
+// шле на кожному старті, - інакше вибране нового профілю пішло б у старий акаунт.
+export function isSwitchPending() {
+    if (!levendeActive || !Lampa.Storage.get(HAS_APPLIED_KEY, false)) return false
+    return String(Lampa.Storage.get('lampac_profile_id', '')) !== String(Lampa.Storage.get(CURRENT_PROFILE_KEY, ''))
 }
 
 // Called from the 'profile' Listener in main.js.

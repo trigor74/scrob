@@ -1744,7 +1744,8 @@ function restoreSession() {
         updateHeaderButton()
 
         // Start sync if enabled (lifecycle wiring)
-        if (Lampa.Storage.get(KEYS.SYNC_ENABLED)) {
+        // Під levende не стартувати, поки перемикання профілю не застосовано
+        if (Lampa.Storage.get(KEYS.SYNC_ENABLED) && !levende.isSwitchPending()) {
             sync.start()
             timelineSync.start()
         }
