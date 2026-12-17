@@ -2080,6 +2080,71 @@
     // converged save; profile switch resets them so the next update fetches fresh state.
 
 
+    // ─── Журнал: що локально змінив сам Scrob ─────────────────
+    // Вибране змінюють двоє - Scrob і lampac, і lampac про зміни Scrob не знає. Коли levende
+    // при перемиканні профілю бере favorite з lampac, додане через Scrob зникає, а прибране
+    // повертається, і без журналу це не відрізнити від дій користувача.
+    // Запис списку: own[key] - SCROB_ADDED / SCROB_REMOVED; replaced - favorite підмінили,
+    // список ще не звірено; journal - журнал повний (без нього не знаємо, звідки старі картки).
+    // Лежить у дзеркалі, тож скидається й переноситься разом із ним.
+    var SCROB_ADDED = 1;
+    var SCROB_REMOVED = -1;
+    // Чи є прибрана картка ще в lampac, невідомо, тому позначки не очищаються самі -
+    // лише обмежуємо їх кількість, найстаріші відкидаємо.
+    var MAX_REMOVED_MARKS = 500;
+    function setOwnMark(list, elemKey, mark) {
+      if (!list.own) list.own = {};
+      delete list.own[elemKey]; // щоб нова позначка стала останньою за порядком
+      if (!mark) return;
+      list.own[elemKey] = mark;
+      if (mark !== SCROB_REMOVED) return;
+      var removed = Object.keys(list.own).filter(function (key) {
+        return list.own[key] === SCROB_REMOVED;
+      });
+      for (var i = 0; i < removed.length - MAX_REMOVED_MARKS; i++) delete list.own[removed[i]];
+    }
+    function getOwnMark(listName, elemKey) {
+      var list = getList(listName);
+      return list && list.own && list.own[elemKey] || 0;
+    }
+
+    // Картку змінив користувач (подію отримав і lampac) - позначка Scrob більше не діє.
+    // Тип картки в позначці може відрізнятися від визначеного локально, тож лише за id.
+    function forgetOwnMarks(listName, tmdbId) {
+      var m = get();
+      var list = m.lists[listName];
+      if (!list || !list.own) return;
+      var found = Object.keys(list.own).filter(function (key) {
+        return key.substring(key.indexOf(':') + 1) === String(tmdbId);
+      });
+      if (!found.length) return;
+      for (var i = 0; i < found.length; i++) delete list.own[found[i]];
+      save(m);
+    }
+    function isReplaced(listName) {
+      var list = getList(listName);
+      return !!(list && list.replaced);
+    }
+    function hasJournal(listName) {
+      var list = getList(listName);
+      return !!(list && list.journal);
+    }
+
+    // Список після підміни звірено. again - частину карток поки не повернути (заважає інша
+    // позначка, яку прибере звірка сусіднього списку): ще один прохід, але не більше.
+    function passReplaced(listName, again) {
+      var m = get();
+      var list = m.lists[listName];
+      if (!list || !list.replaced) return;
+      if (again && list.replaced > 1) {
+        list.replaced = 1;
+      } else {
+        delete list.replaced;
+        list.journal = 1;
+      }
+      save(m);
+    }
+
     // Get the storage key for the active profile's mirror
     function mirrorKey() {
       var pid = Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID) || 'default';
@@ -2136,6 +2201,13 @@
       Lampa.Storage.set(mirrorKey(), emptyMirror());
     }
 
+    // Лишити дзеркало, але вважати застарілим - найближчий start() звірить одразу
+    function expire() {
+      var m = get();
+      m.time = 0;
+      Lampa.Storage.set(mirrorKey(), m);
+    }
+
     // Get a list entry by name (returns undefined if not found)
     function getList(name) {
       var m = get();
@@ -2145,10 +2217,18 @@
     // Set a list entry by name
     function setList(name, listId) {
       var m = get();
-      m.lists[name] = {
+      var previous = m.lists[name];
+      var list = {
         list_id: listId,
-        items: m.lists[name] ? m.lists[name].items : {}
+        items: previous ? previous.items : {}
       };
+      // Журнал стосується саме цього списку на сервері
+      if (previous && previous.list_id === listId) {
+        if (previous.own) list.own = previous.own;
+        if (previous.replaced) list.replaced = previous.replaced;
+        if (previous.journal) list.journal = previous.journal;
+      }
+      m.lists[name] = list;
       save(m);
     }
 
@@ -2159,8 +2239,9 @@
       return list.items[elemKey] || null;
     }
 
-    // Set item_id in mirror for a specific list and element key
-    function setItemId(listName, elemKey, itemId) {
+    // Set item_id in mirror for a specific list and element key.
+    // own - SCROB_ADDED, якщо картку щойно додав локально Scrob.
+    function setItemId(listName, elemKey, itemId, own) {
       var m = get();
       if (!m.lists[listName]) {
         m.lists[listName] = {
@@ -2168,7 +2249,11 @@
           items: {}
         };
       }
-      m.lists[listName].items[elemKey] = itemId;
+      var list = m.lists[listName];
+      list.items[elemKey] = itemId;
+      if (own) setOwnMark(list, elemKey, own);
+      // Картка знову є на сервері - позначка про видалення застаріла
+      else if (list.own && list.own[elemKey] === SCROB_REMOVED) delete list.own[elemKey];
       save(m);
     }
 
@@ -2207,11 +2292,13 @@
       return !!(list && list.failed && list.failed[elemKey]);
     }
 
-    // Remove item_id from mirror for a specific list and element key
-    function removeItemId(listName, elemKey) {
+    // Remove item_id from mirror for a specific list and element key.
+    // own - SCROB_REMOVED, якщо картку прибрали на сервері, а не користувач тут.
+    function removeItemId(listName, elemKey, own) {
       var m = get();
       if (m.lists[listName] && m.lists[listName].items) {
         delete m.lists[listName].items[elemKey];
+        if (own || m.lists[listName].own) setOwnMark(m.lists[listName], elemKey, own);
         save(m);
       }
     }
@@ -2516,6 +2603,12 @@
       }
       if (!favorite.card) favorite.card = [];
       return favorite;
+    }
+    function hasCards(favorite) {
+      for (var key in favorite) {
+        if (key !== 'card' && Array.isArray(favorite[key]) && favorite[key].length) return true;
+      }
+      return false;
     }
 
     // Single favorite write under the received guard (core Timeline received pattern).
@@ -2917,6 +3010,31 @@
         }
       }
       return true;
+    }
+
+    // Дії користувача зі списками бачить і lampac, тож журнал Scrob для цієї картки більше
+    // не діє (mirror.js). Слухаємо завжди, а не лише поки синхронізація працює: інакше картку,
+    // додану при вимкненій синхронізації, наступна звірка прибрала б як видалену в Scrob.
+    function onUserChange(lampaKey, card) {
+      if (received || !lampaKey || !card || !card.id) return;
+      var target = resolveListId(lampaKey);
+      if (target) forgetOwnMarks(target.listName, parseInt(card.id, 10));
+    }
+    var userChangesWatched = false;
+
+    // Викликається один раз при запуску плагіна (main.js), незалежно від start()/stop().
+    function watchUserChanges() {
+      if (userChangesWatched) return;
+      userChangesWatched = true;
+      if (Lampa.Favorite && Lampa.Favorite.listener) {
+        Lampa.Favorite.listener.follow('add,added,remove', function (e) {
+          if (e) onUserChange(e.where, e.card);
+        });
+      }
+      // Власні категорії йдуть повз Favorite.listener - див. onStateChanged()
+      Lampa.Listener.follow('state:changed', function (e) {
+        if (e && e.target === 'favorite' && e.reason === 'update') onUserChange(e.type, e.card);
+      });
     }
     function push(method, lampaKey, card) {
       if (method === 'remove') markRecentRemove(lampaKey, card && card.id);
@@ -3374,26 +3492,37 @@
         // Remote-first: additions and removals relative to the converged mirror.
         var toAddLocal = [];
         var restored = 0;
+        // Favorite підмінили даними lampac: картки, які додав Scrob, треба повернути. Решту
+        // відсутніх прибрали через lampac. Журналу ще немає (перше перемикання після
+        // оновлення) - повертаємо всі: краще зайва картка, ніж загублена.
+        var replaced = isReplaced(listName);
+        var replacedAny = replaced && !hasJournal(listName);
+        var replacedLeft = false;
         for (var sk in scrobSet) {
+          var lostInSwap = replaced && (replacedAny || getOwnMark(listName, sk) === SCROB_ADDED);
           if (typeof mirrorItems[sk] === 'undefined' && !localSet[sk]) {
             toAddLocal.push({
               key: sk,
-              media: scrobSet[sk].media
+              media: scrobSet[sk].media,
+              own: SCROB_ADDED
             });
           } else if (typeof mirrorItems[sk] === 'undefined' && localSet[sk]) {
             // Both sides added the same item while offline — adopt the server item_id.
             setItemId(listName, sk, scrobSet[sk].itemId);
-          } else if (restorePending[listName] && !localSet[sk] && shouldRestoreLocally(favorite, lampaKey, sk)) {
-            // Є на сервері й у дзеркалі, але зникла локально під час масової втрати
-            // (markMassLoss()), і видалення від користувача немає: свої видалення
+          } else if ((lostInSwap || restorePending[listName]) && !localSet[sk] && shouldRestoreLocally(favorite, lampaKey, sk)) {
+            // Є на сервері й у дзеркалі, але зникла локально під час підміни favorite
+            // або масової втрати (markMassLoss()), і видалення від користувача немає: свої видалення
             // плагін одразу шле на сервер через Favorite.listener; обрізання історії
             // й очищення категорії в Lampa теж ідуть через Favorite.remove.
             // Повертаємо із сервера, інакше розбіжність лишилася б назавжди.
             toAddLocal.push({
               key: sk,
-              media: scrobSet[sk].media
+              media: scrobSet[sk].media,
+              own: lostInSwap ? SCROB_ADDED : 0
             });
             restored++;
+          } else if (lostInSwap && !localSet[sk] && !hasPendingRemove(lampaKey, sk)) {
+            replacedLeft = true;
           }
         }
         if (restored) console.log('ScrobSync', 'restored locally missing items:', listName, restored);
@@ -3415,8 +3544,13 @@
             }
             if (!stillQueued) toRemoveLocal.push(mk);
           } else if (!scrobSet[mk] && !localSet[mk]) {
-            removeItemId(listName, mk);
+            removeItemId(listName, mk, hasPendingRemove(lampaKey, mk) ? 0 : SCROB_REMOVED);
           }
+        }
+        // Scrob уже прибирав цю картку, а lampac приніс її знову (він про це не знає):
+        // без позначки вона пішла б назад на сервер.
+        for (var rk in localSet) {
+          if (!scrobSet[rk] && typeof mirrorItems[rk] === 'undefined' && getOwnMark(listName, rk) === SCROB_REMOVED) toRemoveLocal.push(rk);
         }
         var listChanged = toAddLocal.length > 0 || toRemoveLocal.length > 0;
         var ai, ri;
@@ -3428,9 +3562,12 @@
         // як видалення (див. markMassLoss()).
         if (listChanged) tracked.write();
         for (ai = 0; ai < toAddLocal.length; ai++) {
-          setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId);
+          setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId, toAddLocal[ai].own);
         }
-        for (ri = 0; ri < toRemoveLocal.length; ri++) removeItemId(listName, toRemoveLocal[ri]);
+        for (ri = 0; ri < toRemoveLocal.length; ri++) {
+          removeItemId(listName, toRemoveLocal[ri], SCROB_REMOVED);
+        }
+        passReplaced(listName, replacedLeft);
 
         // Local-first: push what is local but missing on the server.
         // Skip elements already marked permanently unpushable (markItemFailed) -
@@ -3754,11 +3891,19 @@
           var newId = Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID);
           if (newId !== lastProfileId) {
             lastProfileId = newId;
-            // Stop, reset mirror + tracker stamp, re-sync for new profile.
+            // Stop, expire the tracker stamp, re-sync for new profile.
             // Mirrors core: profile_select resets tracker time/version to force a dump.
             stop$1();
-            reset();
-            clearInitialDone();
+            // Дзеркало - своє в кожного профілю, і favorite щойно відновлено з бекапу
+            // цього ж профілю (profiles.js), тож воно чинне. Раніше його скидали, і
+            // картка, видалена в Scrob, поки був активний інший профіль, поверталася на
+            // сервер. Без бекапу favorite порожній - тоді починаємо з чистого дзеркала.
+            if (Object.keys(get().lists).length && hasCards(readFavorite())) {
+              expire();
+            } else {
+              reset();
+              clearInitialDone();
+            }
             start$1();
           }
         }
@@ -3839,7 +3984,7 @@
           for (p = 0; p < toPull.length; p++) tracked.add(lampaKey, toPull[p].key, toPull[p].media);
           if (toPull.length) tracked.write(); // раніше за дзеркало - див. convergeOneList()
           for (p = 0; p < toPull.length; p++) {
-            setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId);
+            setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId, SCROB_ADDED);
           }
           // Adopt server item_ids for keys the push just created (409 or fresh).
           api.getListItems(listId, function (fresh) {
@@ -3912,6 +4057,8 @@
       if (defaultName && m.lists[defaultName]) {
         // Clear items so reconcile does a full diff
         m.lists[defaultName].items = {};
+        delete m.lists[defaultName].own;
+        delete m.lists[defaultName].journal;
       }
       save(m);
 
@@ -8960,6 +9107,9 @@
 
       // "Останній переглянутий епізод" бейдж на повній картці серіалу
       init(ICON_SVG);
+
+      // Журнал змін Scrob має знати про дії користувача й при вимкненій синхронізації
+      watchUserChanges();
       if (window.appready) {
         restoreSession();
         refreshCustomMenu();
