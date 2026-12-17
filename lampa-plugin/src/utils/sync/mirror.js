@@ -7,6 +7,82 @@
 
 import { KEYS } from '../storage'
 
+// ─── Журнал: що локально змінив сам Scrob ─────────────────
+// Вибране змінюють двоє - Scrob і lampac, і lampac про зміни Scrob не знає. Коли levende
+// при перемиканні профілю бере favorite з lampac, додане через Scrob зникає, а прибране
+// повертається, і без журналу це не відрізнити від дій користувача.
+// Запис списку: own[key] - SCROB_ADDED / SCROB_REMOVED; replaced - favorite підмінили,
+// список ще не звірено; journal - журнал повний (без нього не знаємо, звідки старі картки).
+// Лежить у дзеркалі, тож скидається й переноситься разом із ним.
+export var SCROB_ADDED = 1
+export var SCROB_REMOVED = -1
+// Чи є прибрана картка ще в lampac, невідомо, тому позначки не очищаються самі -
+// лише обмежуємо їх кількість, найстаріші відкидаємо.
+var MAX_REMOVED_MARKS = 500
+
+function setOwnMark(list, elemKey, mark) {
+    if (!list.own) list.own = {}
+    delete list.own[elemKey] // щоб нова позначка стала останньою за порядком
+    if (!mark) return
+    list.own[elemKey] = mark
+    if (mark !== SCROB_REMOVED) return
+    var removed = Object.keys(list.own).filter(function (key) { return list.own[key] === SCROB_REMOVED })
+    for (var i = 0; i < removed.length - MAX_REMOVED_MARKS; i++) delete list.own[removed[i]]
+}
+
+export function getOwnMark(listName, elemKey) {
+    var list = getList(listName)
+    return (list && list.own && list.own[elemKey]) || 0
+}
+
+// Картку змінив користувач (подію отримав і lampac) - позначка Scrob більше не діє.
+// Тип картки в позначці може відрізнятися від визначеного локально, тож лише за id.
+export function forgetOwnMarks(listName, tmdbId) {
+    var m = get()
+    var list = m.lists[listName]
+    if (!list || !list.own) return
+    var found = Object.keys(list.own).filter(function (key) {
+        return key.substring(key.indexOf(':') + 1) === String(tmdbId)
+    })
+    if (!found.length) return
+    for (var i = 0; i < found.length; i++) delete list.own[found[i]]
+    save(m)
+}
+
+// Favorite активного профілю підмінили цілком даними lampac. Кожен список тримає ознаку,
+// доки його не звірять, - і після перезапуску теж.
+export function markReplaced() {
+    var m = get()
+    for (var name in m.lists) m.lists[name].replaced = 2
+    m.time = 0 // звірити одразу
+    Lampa.Storage.set(mirrorKey(), m)
+}
+
+export function isReplaced(listName) {
+    var list = getList(listName)
+    return !!(list && list.replaced)
+}
+
+export function hasJournal(listName) {
+    var list = getList(listName)
+    return !!(list && list.journal)
+}
+
+// Список після підміни звірено. again - частину карток поки не повернути (заважає інша
+// позначка, яку прибере звірка сусіднього списку): ще один прохід, але не більше.
+export function passReplaced(listName, again) {
+    var m = get()
+    var list = m.lists[listName]
+    if (!list || !list.replaced) return
+    if (again && list.replaced > 1) {
+        list.replaced = 1
+    } else {
+        delete list.replaced
+        list.journal = 1
+    }
+    save(m)
+}
+
 // Get the storage key for the active profile's mirror
 function mirrorKey() {
     var pid = Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID) || 'default'
@@ -65,6 +141,13 @@ export function reset() {
     Lampa.Storage.set(mirrorKey(), emptyMirror())
 }
 
+// Лишити дзеркало, але вважати застарілим - найближчий start() звірить одразу
+export function expire() {
+    var m = get()
+    m.time = 0
+    Lampa.Storage.set(mirrorKey(), m)
+}
+
 // Get a list entry by name (returns undefined if not found)
 export function getList(name) {
     var m = get()
@@ -74,10 +157,15 @@ export function getList(name) {
 // Set a list entry by name
 export function setList(name, listId) {
     var m = get()
-    m.lists[name] = {
-        list_id: listId,
-        items: m.lists[name] ? m.lists[name].items : {}
+    var previous = m.lists[name]
+    var list = { list_id: listId, items: previous ? previous.items : {} }
+    // Журнал стосується саме цього списку на сервері
+    if (previous && previous.list_id === listId) {
+        if (previous.own) list.own = previous.own
+        if (previous.replaced) list.replaced = previous.replaced
+        if (previous.journal) list.journal = previous.journal
     }
+    m.lists[name] = list
     save(m)
 }
 
@@ -88,13 +176,18 @@ export function getItemId(listName, elemKey) {
     return list.items[elemKey] || null
 }
 
-// Set item_id in mirror for a specific list and element key
-export function setItemId(listName, elemKey, itemId) {
+// Set item_id in mirror for a specific list and element key.
+// own - SCROB_ADDED, якщо картку щойно додав локально Scrob.
+export function setItemId(listName, elemKey, itemId, own) {
     var m = get()
     if (!m.lists[listName]) {
         m.lists[listName] = { list_id: null, items: {} }
     }
-    m.lists[listName].items[elemKey] = itemId
+    var list = m.lists[listName]
+    list.items[elemKey] = itemId
+    if (own) setOwnMark(list, elemKey, own)
+    // Картка знову є на сервері - позначка про видалення застаріла
+    else if (list.own && list.own[elemKey] === SCROB_REMOVED) delete list.own[elemKey]
     save(m)
 }
 
@@ -129,11 +222,13 @@ export function isItemFailed(listName, elemKey) {
     return !!(list && list.failed && list.failed[elemKey])
 }
 
-// Remove item_id from mirror for a specific list and element key
-export function removeItemId(listName, elemKey) {
+// Remove item_id from mirror for a specific list and element key.
+// own - SCROB_REMOVED, якщо картку прибрали на сервері, а не користувач тут.
+export function removeItemId(listName, elemKey, own) {
     var m = get()
     if (m.lists[listName] && m.lists[listName].items) {
         delete m.lists[listName].items[elemKey]
+        if (own || m.lists[listName].own) setOwnMark(m.lists[listName], elemKey, own)
         save(m)
     }
 }
