@@ -9,7 +9,7 @@
 // - Mirror: Tracker-model {version,time} stamp; 409 resolves the real item_id,
 //   deletes always use a resolved item_id. received flag guards echo.
 
-import * as api from '../api'
+import * as restApi from '../api'
 import { registerHandlers, unregisterHandlers, bindUpdate, bindDropSync } from './handler'
 import { KEYS, hasSession } from '../storage'
 import {
@@ -57,6 +57,52 @@ var RETRY_MAX = 3
 // лишилася на сервері, буде повернуто - так обидві сторони знову збігаються.
 var REMOVE_GUARD_MS = 60000
 var recentRemoves = {}
+
+// Списки, які треба повернути локально після масової втрати favorite (див.
+// markMassLoss()): listName → true. Позначка живе, доки список не звірено успішно, -
+// якщо запит одного списку впав, решта вже відновлена, і за часткою втрат його
+// наступного разу було б не впізнати.
+var restorePending = {}
+// Менший список нічого не каже про масову втрату: 1-2 картки могли й видалити.
+var MASS_LOSS_MIN_ITEMS = 3
+
+// ─── Зупинка посеред запитів ──────────────────────────────
+
+// Змінюється в stop(). Звірка - це ланцюжок запитів, і stop() (перемикання профілю,
+// вихід) його не обривав: відповідь старого запуску дописувала картки попереднього
+// профілю у favorite й дзеркало нового, слала їх на сервер уже з новим ключем і
+// скидала updateRunning нової звірки. Тому все, що старий запуск ще чекає, після
+// stop() просто не виконується; прапорці, які воно мало скинути, скидає сам stop().
+var runId = 0
+
+function live(fn) {
+    if (typeof fn !== 'function') return fn
+    var id = runId
+    return function () {
+        if (id === runId) fn.apply(null, arguments)
+    }
+}
+
+// Той самий запит, але його колбеки діють лише до stop().
+function liveRequest(request) {
+    return function () {
+        var args = []
+        for (var i = 0; i < arguments.length; i++) args.push(live(arguments[i]))
+        return request.apply(null, args)
+    }
+}
+
+// Усі запити цього файлу - через обгортку; напряму restApi не викликати.
+var api = {
+    getLists: liveRequest(restApi.getLists),
+    createList: liveRequest(restApi.createList),
+    getListItems: liveRequest(restApi.getListItems),
+    addListItem: liveRequest(restApi.addListItem),
+    deleteListItem: liveRequest(restApi.deleteListItem),
+    getDropped: liveRequest(restApi.getDropped),
+    dropMedia: liveRequest(restApi.dropMedia),
+    undropMedia: liveRequest(restApi.undropMedia)
+}
 
 // ─── Conflict detection ───────────────────────────────────
 
@@ -115,6 +161,13 @@ function readFavorite() {
     return favorite
 }
 
+function hasCards(favorite) {
+    for (var key in favorite) {
+        if (key !== 'card' && Array.isArray(favorite[key]) && favorite[key].length) return true
+    }
+    return false
+}
+
 // Single favorite write under the received guard (core Timeline received pattern).
 // Lampa.Favorite.check()/Lampa.Favorite.get() read from the core's own
 // in-memory data$1 cache, NOT from Storage directly (confirmed against
@@ -150,6 +203,53 @@ function writeFavorite(favorite) {
     Lampa.Storage.set('favorite', favorite)
     if (Lampa.Favorite && typeof Lampa.Favorite.read === 'function') Lampa.Favorite.read(true)
     received = false
+}
+
+// Favorite на час звірки, що складається з багатьох запитів. Між ними favorite може
+// змінити хтось інший: bookmark.js lampac накладає свою дельту й кладе в Storage НОВИЙ
+// об'єкт. Запис знімка, зробленого на початку звірки, стирав ці зміни, а lampac їх
+// удруге не надішле (його курсор уже пішов далі). Тому свої зміни запам'ятовуємо, і
+// щойно об'єкт у Storage підмінили - накладаємо їх на нього.
+function trackFavorite() {
+    var favorite = readFavorite()
+    var profileId = String(Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID))
+    var ops = []
+
+    // Профіль перемкнули посеред звірки: у Storage вже чужий favorite.
+    function sameProfile() {
+        return String(Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID)) === profileId
+    }
+
+    function apply(op) {
+        var id = parseInt(parseElementKey(op.key).tmdbId, 10)
+        if (op.media) applyRemoteAdd(favorite, op.lampaKey, id, op.media)
+        else applyRemoteRemove(favorite, op.lampaKey, id)
+    }
+
+    function run(op) {
+        ops.push(op)
+        apply(op)
+    }
+
+    function current() {
+        if (!sameProfile()) return favorite
+        var live = readFavorite()
+        if (live === favorite) return favorite
+        favorite = live
+        for (var i = 0; i < ops.length; i++) {
+            // Додану картку користувач міг тим часом прибрати сам.
+            if (ops[i].media && hasPendingRemove(ops[i].lampaKey, ops[i].key)) continue
+            apply(ops[i])
+        }
+        return favorite
+    }
+
+    return {
+        current: current,
+        add: function (lampaKey, key, media) { run({ lampaKey: lampaKey, key: key, media: media }) },
+        remove: function (lampaKey, key) { run({ lampaKey: lampaKey, key: key }) },
+        write: function () { if (sameProfile()) writeFavorite(current()) }
+    }
 }
 
 // ─── Outbound: Favorite.listener + state:changed → serial queue ───
@@ -392,8 +492,55 @@ function hasLocalId(list, id) {
     return false
 }
 
+// Масова втрата favorite: картки зникли одразу з більшості списків повз Lampa.Favorite
+// (напр. bookmark.js lampac до 7941d27 накладав дельту на порожній favorite, коли Lampa
+// перенесла його з localStorage в IndexedDB). Лише тоді відсутні картки повертаємо із
+// сервера. Поодинокі зникнення чіпати не можна: lampac так само, без події remove,
+// приносить законні видалення, зроблені там, де Scrob не працює (пристрій без
+// плагіна, нативний клієнт), - вони поверталися б після кожної звірки.
+// Ознака: у понад половині списків (від MASS_LOSS_MIN_ITEMS карток) бракує щонайменше
+// половини карток. Очищення однієї категорії на іншому пристрої під неї не підпадає,
+// хіба що інших списків немає.
+function markMassLoss(favorite, targets) {
+    var big = 0
+    var hit = 0
+    var affected = []
+
+    function collectIds(ids, list) {
+        if (!Array.isArray(list)) return
+        for (var i = 0; i < list.length; i++) ids[parseInt(list[i], 10)] = true
+    }
+
+    for (var name in targets) {
+        var lampaKey = targets[name].lampaKey
+        if (!lampaKey) continue
+        var items = (mirror.getList(name) || {}).items || {}
+        var ids = {}
+        collectIds(ids, favorite[lampaKey])
+        // Інша взаємовиключна позначка - картку перенесли, а не втратили.
+        if (MARK_KEYS.indexOf(lampaKey) !== -1) {
+            for (var m = 0; m < MARK_KEYS.length; m++) collectIds(ids, favorite[MARK_KEYS[m]])
+        }
+        var total = 0
+        var lost = 0
+        for (var key in items) {
+            total++
+            if (!ids[parseInt(parseElementKey(key).tmdbId, 10)] && !hasPendingRemove(lampaKey, key)) lost++
+        }
+        if (lost) affected.push(name)
+        if (total >= MASS_LOSS_MIN_ITEMS) {
+            big++
+            if (lost * 2 >= total) hit++
+        }
+    }
+
+    if (!hit || hit * 2 <= big) return
+    for (var a = 0; a < affected.length; a++) restorePending[affected[a]] = true
+    console.warn('ScrobSync', 'mass loss of local favorites, restoring lists:', affected.length)
+}
+
 // Чи повертати локально картку, яка є на сервері й у дзеркалі, але її немає в
-// localElementSet(). Не повертаємо, якщо:
+// localElementSet(), - лише для списку з restorePending. Не повертаємо, якщо:
 // - є ще не доведене до сервера видалення від користувача (hasPendingRemove);
 // - id уже лежить у цій категорії (картку лише не впізнано в localElementSet -
 //   інший тип або немає її опису в favorite.card): дописувати нічого, а
@@ -412,6 +559,38 @@ function shouldRestoreLocally(favorite, lampaKey, elemKey) {
         }
     }
     return true
+}
+
+// Дії користувача зі списками бачить і lampac, тож журнал Scrob для цієї картки більше
+// не діє (mirror.js). Слухаємо завжди, а не лише поки синхронізація працює: інакше картку,
+// додану при вимкненій синхронізації, наступна звірка прибрала б як видалену в Scrob.
+function onUserChange(lampaKey, card) {
+    if (received || !lampaKey || !card || !card.id) return
+    var target = resolveListId(lampaKey)
+    if (target) mirror.forgetOwnMarks(target.listName, parseInt(card.id, 10))
+}
+
+var userChangesWatched = false
+
+// Викликається один раз при запуску плагіна (main.js), незалежно від start()/stop().
+export function watchUserChanges() {
+    if (userChangesWatched) return
+    userChangesWatched = true
+    if (Lampa.Favorite && Lampa.Favorite.listener) {
+        Lampa.Favorite.listener.follow('add,added,remove', function (e) {
+            if (e) onUserChange(e.where, e.card)
+        })
+    }
+    // Власні категорії йдуть повз Favorite.listener - див. onStateChanged()
+    Lampa.Listener.follow('state:changed', function (e) {
+        if (e && e.target === 'favorite' && e.reason === 'update') onUserChange(e.type, e.card)
+    })
+}
+
+// Favorite активного профілю підмінили цілком (levende бере його з lampac) - викликати
+// після зміни ACTIVE_PROFILE_ID і до start(). Див. журнал у mirror.js.
+export function favoriteReplaced() {
+    mirror.markReplaced()
 }
 
 function push(method, lampaKey, card) {
@@ -685,7 +864,7 @@ function ensureList(name, lampaKey, callback) {
 
 // ─── Converge: single update() for inbound WS + polling ───
 // Mirrors Account.Bookmarks.update(): fetch everything, converge every pair,
-// single favorite write, bump the Tracker stamp.
+// write favorite per changed list (before its mirror), bump the Tracker stamp.
 
 export function update(reason) {
     if (!running || !hasSession()) return
@@ -721,7 +900,8 @@ export function invalidate(reason) {
 }
 
 function convergeAll(serverLists, done) {
-    var favorite = readFavorite()
+    var tracked = trackFavorite()
+    var favorite = tracked.current()
     var map = mapstore.getMap()
     var m = mirror.get()
 
@@ -780,26 +960,20 @@ function convergeAll(serverLists, done) {
     }
 
     var names = Object.keys(targets)
-    var changed = false
 
     function next(index) {
         if (index >= names.length) {
-            if (changed) {
-                writeFavorite(favorite)
-                mirror.save(mirror.get())
-            } else {
-                // Still bump the Tracker stamp: converged-noop is a successful sync.
-                mirror.save(mirror.get())
-            }
+            // Bump the Tracker stamp even for a converged no-op: it is a successful sync.
+            // Favorite вже записано в convergeOneList().
+            mirror.save(mirror.get())
             // Self-heal pass: brand-new local keys with no server list yet.
-            selfHeal(favorite, map, byId, byName, function () { done() })
+            selfHeal(tracked.current(), map, byId, byName, function () { done() })
             return
         }
         var listName = names[index]
         var target = targets[listName]
         if (!target.listId || !target.lampaKey) { next(index + 1); return }
-        convergeOneList(listName, target.listId, target.lampaKey, favorite, function (listChanged) {
-            if (listChanged) changed = true
+        convergeOneList(listName, target.listId, target.lampaKey, tracked, function () {
             next(index + 1)
         })
     }
@@ -807,12 +981,15 @@ function convergeAll(serverLists, done) {
         selfHeal(favorite, map, byId, byName, function () { done() })
         return
     }
+    markMassLoss(favorite, targets)
     next(0)
 }
 
 // Converge one pair: pull remote→local and push local→remote, REST only.
-function convergeOneList(listName, listId, lampaKey, favorite, callback) {
+// `tracked` - trackFavorite(): favorite беремо вже після відповіді сервера.
+function convergeOneList(listName, listId, lampaKey, tracked, callback) {
     api.getListItems(listId, function (scrobItems) {
+        var favorite = tracked.current()
         var scrobSet = scrobElementSet(scrobItems)
         var localSet = localElementSet(favorite, lampaKey)
         var mirrorItems = (mirror.getList(listName) || {}).items || {}
@@ -820,25 +997,33 @@ function convergeOneList(listName, listId, lampaKey, favorite, callback) {
         // Remote-first: additions and removals relative to the converged mirror.
         var toAddLocal = []
         var restored = 0
+        // Favorite підмінили даними lampac: картки, які додав Scrob, треба повернути. Решту
+        // відсутніх прибрали через lampac. Журналу ще немає (перше перемикання після
+        // оновлення) - повертаємо всі: краще зайва картка, ніж загублена.
+        var replaced = mirror.isReplaced(listName)
+        var replacedAny = replaced && !mirror.hasJournal(listName)
+        var replacedLeft = false
         for (var sk in scrobSet) {
+            var lostInSwap = replaced && (replacedAny || mirror.getOwnMark(listName, sk) === mirror.SCROB_ADDED)
             if (typeof mirrorItems[sk] === 'undefined' && !localSet[sk]) {
-                toAddLocal.push({ key: sk, media: scrobSet[sk].media })
+                toAddLocal.push({ key: sk, media: scrobSet[sk].media, own: mirror.SCROB_ADDED })
             } else if (typeof mirrorItems[sk] === 'undefined' && localSet[sk]) {
                 // Both sides added the same item while offline — adopt the server item_id.
                 mirror.setItemId(listName, sk, scrobSet[sk].itemId)
-            } else if (!localSet[sk] && shouldRestoreLocally(favorite, lampaKey, sk)) {
-                // Є на сервері й у дзеркалі, але зникла локально, і видалення від
-                // користувача немає (свої видалення плагін одразу шле на сервер через
-                // Favorite.listener; обрізання історії й очищення категорії в Lampa
-                // теж ідуть через Favorite.remove). Отже, картку стерли повз Lampa.Favorite -
-                // напр. старий bookmark.js lampac до 7941d27 накладав дельту на порожній
-                // favorite, коли Lampa перенесла його з localStorage в IndexedDB.
+            } else if ((lostInSwap || restorePending[listName]) && !localSet[sk] && shouldRestoreLocally(favorite, lampaKey, sk)) {
+                // Є на сервері й у дзеркалі, але зникла локально під час підміни favorite
+                // або масової втрати (markMassLoss()), і видалення від користувача немає: свої видалення
+                // плагін одразу шле на сервер через Favorite.listener; обрізання історії
+                // й очищення категорії в Lampa теж ідуть через Favorite.remove.
                 // Повертаємо із сервера, інакше розбіжність лишилася б назавжди.
-                toAddLocal.push({ key: sk, media: scrobSet[sk].media })
+                toAddLocal.push({ key: sk, media: scrobSet[sk].media, own: lostInSwap ? mirror.SCROB_ADDED : 0 })
                 restored++
+            } else if (lostInSwap && !localSet[sk] && !hasPendingRemove(lampaKey, sk)) {
+                replacedLeft = true
             }
         }
         if (restored) console.log('ScrobSync', 'restored locally missing items:', listName, restored)
+        delete restorePending[listName]
         var toRemoveLocal = []
         for (var mk in mirrorItems) {
             if (!scrobSet[mk] && localSet[mk]) {
@@ -853,22 +1038,33 @@ function convergeOneList(listName, listId, lampaKey, favorite, callback) {
                 }
                 if (!stillQueued) toRemoveLocal.push(mk)
             } else if (!scrobSet[mk] && !localSet[mk]) {
-                mirror.removeItemId(listName, mk)
+                mirror.removeItemId(listName, mk, hasPendingRemove(lampaKey, mk) ? 0 : mirror.SCROB_REMOVED)
             }
+        }
+        // Scrob уже прибирав цю картку, а lampac приніс її знову (він про це не знає):
+        // без позначки вона пішла б назад на сервер.
+        for (var rk in localSet) {
+            if (!scrobSet[rk] && typeof mirrorItems[rk] === 'undefined' &&
+                mirror.getOwnMark(listName, rk) === mirror.SCROB_REMOVED) toRemoveLocal.push(rk)
         }
 
         var listChanged = (toAddLocal.length > 0 || toRemoveLocal.length > 0)
 
-        for (var ai = 0; ai < toAddLocal.length; ai++) {
-            var parsed = parseElementKey(toAddLocal[ai].key)
-            applyRemoteAdd(favorite, lampaKey, parseInt(parsed.tmdbId, 10), toAddLocal[ai].media)
-            mirror.setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId)
+        var ai, ri
+        for (ai = 0; ai < toAddLocal.length; ai++) tracked.add(lampaKey, toAddLocal[ai].key, toAddLocal[ai].media)
+        for (ri = 0; ri < toRemoveLocal.length; ri++) tracked.remove(lampaKey, toRemoveLocal[ri])
+        // Favorite пишемо одразу й раніше за дзеркало, а не раз наприкінці звірки:
+        // якщо її перервати (stop(), закрили застосунок), картка лишилася б у дзеркалі
+        // без запису у favorite - і вже не з'явилася б, бо така розбіжність виглядає
+        // як видалення (див. markMassLoss()).
+        if (listChanged) tracked.write()
+        for (ai = 0; ai < toAddLocal.length; ai++) {
+            mirror.setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId, toAddLocal[ai].own)
         }
-        for (var ri = 0; ri < toRemoveLocal.length; ri++) {
-            var rparsed = parseElementKey(toRemoveLocal[ri])
-            applyRemoteRemove(favorite, lampaKey, parseInt(rparsed.tmdbId, 10))
-            mirror.removeItemId(listName, toRemoveLocal[ri])
+        for (ri = 0; ri < toRemoveLocal.length; ri++) {
+            mirror.removeItemId(listName, toRemoveLocal[ri], mirror.SCROB_REMOVED)
         }
+        mirror.passReplaced(listName, replacedLeft)
 
         // Local-first: push what is local but missing on the server.
         // Skip elements already marked permanently unpushable (markItemFailed) -
@@ -881,14 +1077,8 @@ function convergeOneList(listName, listId, lampaKey, favorite, callback) {
         for (var lk in freshLocal) {
             if (!scrobSet[lk] && !mirror.isItemFailed(listName, lk)) toPush.push(lk)
         }
-        if (toPush.length === 0) { callback(listChanged); return }
-        if (listChanged) listChanged = true
-        pushRestItems(listId, listName, toPush, 0, function () {
-            callback(true)
-        })
-    }, function () {
-        callback(false)
-    })
+        pushRestItems(listId, listName, toPush, 0, callback)
+    }, callback)
 }
 
 // Sequential REST push with 150ms pause between writes. Each step re-arms
@@ -907,15 +1097,15 @@ function pushRestItems(listId, listName, items, index, callback) {
     if (!tmdbId) { pushRestItems(listId, listName, items, index + 1, callback); return }
     api.addListItem(listId, tmdbId, parts.mediaType, function (response) {
         mirror.setItemId(listName, items[index], response && response.id ? response.id : null)
-        setTimeout(function () {
+        setTimeout(live(function () {
             pushRestItems(listId, listName, items, index + 1, callback)
-        }, 150)
+        }), 150)
     }, function (err, status) {
         if (status === 409 || String(err).indexOf('409') !== -1) {
             fetchItemId(listId, listName, items[index], function () {
-                setTimeout(function () {
+                setTimeout(live(function () {
                     pushRestItems(listId, listName, items, index + 1, callback)
-                }, 150)
+                }), 150)
             })
             return
         }
@@ -928,15 +1118,15 @@ function pushRestItems(listId, listName, items, index, callback) {
             // no amount of retrying ever succeeds. Mark it instead of queuing
             // a retry that would just fail identically forever.
             mirror.markItemFailed(listName, items[index])
-            setTimeout(function () {
+            setTimeout(live(function () {
                 pushRestItems(listId, listName, items, index + 1, callback)
-            }, 150)
+            }), 150)
             return
         }
         enqueueRetry({ type: 'add', listId: listId, listName: listName, key: items[index], tmdbId: tmdbId, mediaType: parts.mediaType })
-        setTimeout(function () {
+        setTimeout(live(function () {
             pushRestItems(listId, listName, items, index + 1, callback)
-        }, 150)
+        }), 150)
     })
 }
 
@@ -1043,13 +1233,13 @@ function processRetryOp(op) {
         if (typeof op.run !== 'function') return
         op.run(function done() {
             // Success — nothing more to do, already removed from the queue.
-        }, function fail() {
+        }, live(function fail() {
             // Same pattern as 'add'/'remove' below: a retry-of-a-retry that
             // fails again is dropped silently past RETRY_MAX, not renotified —
             // enqueueRetry() itself already shows the Noty on the FIRST failure.
             op.retries = (op.retries || 0) + 1
             if (op.retries <= RETRY_MAX) retryQueue.push(op)
-        })
+        }))
     } else if (op.type === 'add') {
         var parts = parseElementKey(op.key)
         var tmdbId = op.tmdbId || parseInt(parts.tmdbId, 10)
@@ -1173,11 +1363,19 @@ function setupProfileListener() {
             var newId = Lampa.Storage.get(KEYS.ACTIVE_PROFILE_ID)
             if (newId !== lastProfileId) {
                 lastProfileId = newId
-                // Stop, reset mirror + tracker stamp, re-sync for new profile.
+                // Stop, expire the tracker stamp, re-sync for new profile.
                 // Mirrors core: profile_select resets tracker time/version to force a dump.
                 stop()
-                mirror.reset()
-                mirror.clearInitialDone()
+                // Дзеркало - своє в кожного профілю, і favorite щойно відновлено з бекапу
+                // цього ж профілю (profiles.js), тож воно чинне. Раніше його скидали, і
+                // картка, видалена в Scrob, поки був активний інший профіль, поверталася на
+                // сервер. Без бекапу favorite порожній - тоді починаємо з чистого дзеркала.
+                if (Object.keys(mirror.get().lists).length && hasCards(readFavorite())) {
+                    mirror.expire()
+                } else {
+                    mirror.reset()
+                    mirror.clearInitialDone()
+                }
                 start()
             }
         }
@@ -1235,9 +1433,9 @@ function unbindSocketHandlers() {
 function mergePair(lampaKey, listId, listName, callback) {
     console.log('ScrobSync', 'merge pair', listName)
     api.getListItems(listId, function (scrobItems) {
-        var favorite = readFavorite()
+        var tracked = trackFavorite()
         var scrobSet = scrobElementSet(scrobItems)
-        var localSet = localElementSet(favorite, lampaKey)
+        var localSet = localElementSet(tracked.current(), lampaKey)
 
         // Push: localSet − scrobSet (REST only). Same permanently-unpushable
         // skip as convergeOneList()'s toPush above.
@@ -1253,10 +1451,12 @@ function mergePair(lampaKey, listId, listName, callback) {
         }
 
         pushRestItems(listId, listName, toAdd, 0, function () {
-            for (var p = 0; p < toPull.length; p++) {
-                var parsed = parseElementKey(toPull[p].key)
-                applyRemoteAdd(favorite, lampaKey, parseInt(parsed.tmdbId, 10), toPull[p].media)
-                mirror.setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId)
+            var p
+            tracked.current() // за час push favorite могли підмінити
+            for (p = 0; p < toPull.length; p++) tracked.add(lampaKey, toPull[p].key, toPull[p].media)
+            if (toPull.length) tracked.write() // раніше за дзеркало - див. convergeOneList()
+            for (p = 0; p < toPull.length; p++) {
+                mirror.setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId, mirror.SCROB_ADDED)
             }
             // Adopt server item_ids for keys the push just created (409 or fresh).
             api.getListItems(listId, function (fresh) {
@@ -1264,12 +1464,10 @@ function mergePair(lampaKey, listId, listName, callback) {
                 for (var fk in freshSet) {
                     mirror.setItemId(listName, fk, freshSet[fk].itemId)
                 }
-                writeFavorite(favorite)
                 if (!mirror.getList(listName)) mirror.setList(listName, listId)
                 mirror.save(mirror.get())
                 callback()
             }, function () {
-                writeFavorite(favorite)
                 if (!mirror.getList(listName)) mirror.setList(listName, listId)
                 mirror.save(mirror.get())
                 callback()
@@ -1332,6 +1530,8 @@ export function removeMappingFlow(lampaKey, onDone) {
     if (defaultName && m.lists[defaultName]) {
         // Clear items so reconcile does a full diff
         m.lists[defaultName].items = {}
+        delete m.lists[defaultName].own
+        delete m.lists[defaultName].journal
     }
     mirror.save(m)
 
@@ -1426,6 +1626,7 @@ export function start() {
 // Stop the sync engine
 export function stop() {
     running = false
+    runId++ // відповіді на запити цього запуску більше не виконуються - див. live()
     console.log('ScrobSync', 'stopped')
 
     unbindSocketHandlers()
@@ -1459,9 +1660,11 @@ export function stop() {
         updateTimer = null
     }
     updateRunning = false
+    healing = false
     pushRunning = false
     pushQueue = []
     recentRemoves = {}
+    restorePending = {}
 
     // Dropped-status throttle state (§5.3.2) - reset so a stale timestamp
     // from the profile/session just left doesn't linger into the next one

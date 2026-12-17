@@ -1845,6 +1845,9 @@ function startPlugin() {
     // "Останній переглянутий епізод" бейдж на повній картці серіалу
     lastEpisodeBadge.init(ICON_SVG)
 
+    // Журнал змін Scrob має знати про дії користувача й при вимкненій синхронізації
+    sync.watchUserChanges()
+
     if (window.appready) {
         restoreSession()
         refreshCustomMenu()
