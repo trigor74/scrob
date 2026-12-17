@@ -3228,7 +3228,7 @@
 
     // ─── Converge: single update() for inbound WS + polling ───
     // Mirrors Account.Bookmarks.update(): fetch everything, converge every pair,
-    // single favorite write, bump the Tracker stamp.
+    // write favorite per changed list (before its mirror), bump the Tracker stamp.
 
     function update(reason) {
       if (!running$2 || !hasSession()) return;
@@ -3331,16 +3331,11 @@
         }
       }
       var names = Object.keys(targets);
-      var changed = false;
       function next(index) {
         if (index >= names.length) {
-          if (changed) {
-            tracked.write();
-            save(get());
-          } else {
-            // Still bump the Tracker stamp: converged-noop is a successful sync.
-            save(get());
-          }
+          // Bump the Tracker stamp even for a converged no-op: it is a successful sync.
+          // Favorite вже записано в convergeOneList().
+          save(get());
           // Self-heal pass: brand-new local keys with no server list yet.
           selfHeal(tracked.current(), map, byId, byName, function () {
             done();
@@ -3353,8 +3348,7 @@
           next(index + 1);
           return;
         }
-        convergeOneList(listName, target.listId, target.lampaKey, tracked, function (listChanged) {
-          if (listChanged) changed = true;
+        convergeOneList(listName, target.listId, target.lampaKey, tracked, function () {
           next(index + 1);
         });
       }
@@ -3425,14 +3419,18 @@
           }
         }
         var listChanged = toAddLocal.length > 0 || toRemoveLocal.length > 0;
-        for (var ai = 0; ai < toAddLocal.length; ai++) {
-          tracked.add(lampaKey, toAddLocal[ai].key, toAddLocal[ai].media);
+        var ai, ri;
+        for (ai = 0; ai < toAddLocal.length; ai++) tracked.add(lampaKey, toAddLocal[ai].key, toAddLocal[ai].media);
+        for (ri = 0; ri < toRemoveLocal.length; ri++) tracked.remove(lampaKey, toRemoveLocal[ri]);
+        // Favorite пишемо одразу й раніше за дзеркало, а не раз наприкінці звірки:
+        // якщо її перервати (stop(), закрили застосунок), картка лишилася б у дзеркалі
+        // без запису у favorite - і вже не з'явилася б, бо така розбіжність виглядає
+        // як видалення (див. markMassLoss()).
+        if (listChanged) tracked.write();
+        for (ai = 0; ai < toAddLocal.length; ai++) {
           setItemId(listName, toAddLocal[ai].key, scrobSet[toAddLocal[ai].key].itemId);
         }
-        for (var ri = 0; ri < toRemoveLocal.length; ri++) {
-          tracked.remove(lampaKey, toRemoveLocal[ri]);
-          removeItemId(listName, toRemoveLocal[ri]);
-        }
+        for (ri = 0; ri < toRemoveLocal.length; ri++) removeItemId(listName, toRemoveLocal[ri]);
 
         // Local-first: push what is local but missing on the server.
         // Skip elements already marked permanently unpushable (markItemFailed) -
@@ -3445,17 +3443,8 @@
         for (var lk in freshLocal) {
           if (!scrobSet[lk] && !isItemFailed(listName, lk)) toPush.push(lk);
         }
-        if (toPush.length === 0) {
-          callback(listChanged);
-          return;
-        }
-        if (listChanged) listChanged = true;
-        pushRestItems(listId, listName, toPush, 0, function () {
-          callback(true);
-        });
-      }, function () {
-        callback(false);
-      });
+        pushRestItems(listId, listName, toPush, 0, callback);
+      }, callback);
     }
 
     // Sequential REST push with 150ms pause between writes. Each step re-arms
@@ -3845,9 +3834,11 @@
           });
         }
         pushRestItems(listId, listName, toAdd, 0, function () {
+          var p;
           tracked.current(); // за час push favorite могли підмінити
-          for (var p = 0; p < toPull.length; p++) {
-            tracked.add(lampaKey, toPull[p].key, toPull[p].media);
+          for (p = 0; p < toPull.length; p++) tracked.add(lampaKey, toPull[p].key, toPull[p].media);
+          if (toPull.length) tracked.write(); // раніше за дзеркало - див. convergeOneList()
+          for (p = 0; p < toPull.length; p++) {
             setItemId(listName, toPull[p].key, scrobSet[toPull[p].key].itemId);
           }
           // Adopt server item_ids for keys the push just created (409 or fresh).
@@ -3856,12 +3847,10 @@
             for (var fk in freshSet) {
               setItemId(listName, fk, freshSet[fk].itemId);
             }
-            tracked.write();
             if (!getList(listName)) setList(listName, listId);
             save(get());
             callback();
           }, function () {
-            tracked.write();
             if (!getList(listName)) setList(listName, listId);
             save(get());
             callback();
