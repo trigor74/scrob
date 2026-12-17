@@ -9,7 +9,7 @@
 // - Mirror: Tracker-model {version,time} stamp; 409 resolves the real item_id,
 //   deletes always use a resolved item_id. received flag guards echo.
 
-import * as api from '../api'
+import * as restApi from '../api'
 import { registerHandlers, unregisterHandlers, bindUpdate, bindDropSync } from './handler'
 import { KEYS, hasSession } from '../storage'
 import {
@@ -65,6 +65,44 @@ var recentRemoves = {}
 var restorePending = {}
 // Менший список нічого не каже про масову втрату: 1-2 картки могли й видалити.
 var MASS_LOSS_MIN_ITEMS = 3
+
+// ─── Зупинка посеред запитів ──────────────────────────────
+
+// Змінюється в stop(). Звірка - це ланцюжок запитів, і stop() (перемикання профілю,
+// вихід) його не обривав: відповідь старого запуску дописувала картки попереднього
+// профілю у favorite й дзеркало нового, слала їх на сервер уже з новим ключем і
+// скидала updateRunning нової звірки. Тому все, що старий запуск ще чекає, після
+// stop() просто не виконується; прапорці, які воно мало скинути, скидає сам stop().
+var runId = 0
+
+function live(fn) {
+    if (typeof fn !== 'function') return fn
+    var id = runId
+    return function () {
+        if (id === runId) fn.apply(null, arguments)
+    }
+}
+
+// Той самий запит, але його колбеки діють лише до stop().
+function liveRequest(request) {
+    return function () {
+        var args = []
+        for (var i = 0; i < arguments.length; i++) args.push(live(arguments[i]))
+        return request.apply(null, args)
+    }
+}
+
+// Усі запити цього файлу - через обгортку; напряму restApi не викликати.
+var api = {
+    getLists: liveRequest(restApi.getLists),
+    createList: liveRequest(restApi.createList),
+    getListItems: liveRequest(restApi.getListItems),
+    addListItem: liveRequest(restApi.addListItem),
+    deleteListItem: liveRequest(restApi.deleteListItem),
+    getDropped: liveRequest(restApi.getDropped),
+    dropMedia: liveRequest(restApi.dropMedia),
+    undropMedia: liveRequest(restApi.undropMedia)
+}
 
 // ─── Conflict detection ───────────────────────────────────
 
@@ -1010,15 +1048,15 @@ function pushRestItems(listId, listName, items, index, callback) {
     if (!tmdbId) { pushRestItems(listId, listName, items, index + 1, callback); return }
     api.addListItem(listId, tmdbId, parts.mediaType, function (response) {
         mirror.setItemId(listName, items[index], response && response.id ? response.id : null)
-        setTimeout(function () {
+        setTimeout(live(function () {
             pushRestItems(listId, listName, items, index + 1, callback)
-        }, 150)
+        }), 150)
     }, function (err, status) {
         if (status === 409 || String(err).indexOf('409') !== -1) {
             fetchItemId(listId, listName, items[index], function () {
-                setTimeout(function () {
+                setTimeout(live(function () {
                     pushRestItems(listId, listName, items, index + 1, callback)
-                }, 150)
+                }), 150)
             })
             return
         }
@@ -1031,15 +1069,15 @@ function pushRestItems(listId, listName, items, index, callback) {
             // no amount of retrying ever succeeds. Mark it instead of queuing
             // a retry that would just fail identically forever.
             mirror.markItemFailed(listName, items[index])
-            setTimeout(function () {
+            setTimeout(live(function () {
                 pushRestItems(listId, listName, items, index + 1, callback)
-            }, 150)
+            }), 150)
             return
         }
         enqueueRetry({ type: 'add', listId: listId, listName: listName, key: items[index], tmdbId: tmdbId, mediaType: parts.mediaType })
-        setTimeout(function () {
+        setTimeout(live(function () {
             pushRestItems(listId, listName, items, index + 1, callback)
-        }, 150)
+        }), 150)
     })
 }
 
@@ -1146,13 +1184,13 @@ function processRetryOp(op) {
         if (typeof op.run !== 'function') return
         op.run(function done() {
             // Success — nothing more to do, already removed from the queue.
-        }, function fail() {
+        }, live(function fail() {
             // Same pattern as 'add'/'remove' below: a retry-of-a-retry that
             // fails again is dropped silently past RETRY_MAX, not renotified —
             // enqueueRetry() itself already shows the Noty on the FIRST failure.
             op.retries = (op.retries || 0) + 1
             if (op.retries <= RETRY_MAX) retryQueue.push(op)
-        })
+        }))
     } else if (op.type === 'add') {
         var parts = parseElementKey(op.key)
         var tmdbId = op.tmdbId || parseInt(parts.tmdbId, 10)
@@ -1529,6 +1567,7 @@ export function start() {
 // Stop the sync engine
 export function stop() {
     running = false
+    runId++ // відповіді на запити цього запуску більше не виконуються - див. live()
     console.log('ScrobSync', 'stopped')
 
     unbindSocketHandlers()
@@ -1562,6 +1601,7 @@ export function stop() {
         updateTimer = null
     }
     updateRunning = false
+    healing = false
     pushRunning = false
     pushQueue = []
     recentRemoves = {}
